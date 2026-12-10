@@ -12,6 +12,7 @@ from typing import Literal
 
 import boto3
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 import main
@@ -20,6 +21,18 @@ from auth import InvalidApiKeyError, hash_key, resolve_role
 from outcomes import record_claim_feedback, record_pitch_outcome
 
 app = FastAPI(title="APEX API", version="0.1.0")
+
+# Permissive CORS: the UI and this API are same-origin in the deployed
+# workshop setup (both behind $WORKSHOP_URL/app/<port>/), but local dev
+# (vite on one port, uvicorn on another) needs this. No cookies are used —
+# auth is the X-Apex-Api-Key header — so a wildcard origin carries no
+# credential-leak risk.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 ARTIFACTS_BUCKET = os.environ.get("APEX_ARTIFACTS_BUCKET")
 
@@ -77,9 +90,11 @@ async def submit_pitch_pack(req: SubmitRequest, x_apex_api_key: str | None = Hea
         _sessions[session_id] = {"status": "error", "result": None, "error": str(e), "owner": hash_key(x_apex_api_key)}
         raise HTTPException(status_code=500, detail=str(e))
 
-    _sessions[session_id] = {
-        "status": "done", "result": {"summary": "".join(text_parts)}, "owner": hash_key(x_apex_api_key),
-    }
+    result = {"summary": "".join(text_parts)}
+    structured = main.get_structured_result(session_id)
+    if structured is not None:
+        result["structured"] = structured
+    _sessions[session_id] = {"status": "done", "result": result, "owner": hash_key(x_apex_api_key)}
     return {"session_id": session_id}
 
 

@@ -23,6 +23,25 @@ from auth import resolve_role, InvalidApiKeyError
 app = BedrockAgentCoreApp()
 log = app.logger
 
+# Structured submit_pitch_pack/generate_pptx_deck results, keyed by session_id,
+# so api.py can expose the real verify_and_score()/deck output instead of only
+# the streamed text summary — populated by the tools in build_tools() below,
+# read via get_structured_result(). Bounded the same way as the agent cache
+# (agent_factory below) so a long-running process can't leak memory.
+_structured_results: OrderedDict[str, dict] = OrderedDict()
+
+
+def _record_structured_result(session_id: str, **fields):
+    entry = _structured_results.setdefault(session_id, {})
+    entry.update(fields)
+    _structured_results.move_to_end(session_id)
+    if len(_structured_results) > 128:
+        _structured_results.popitem(last=False)
+
+
+def get_structured_result(session_id: str) -> dict | None:
+    return _structured_results.get(session_id)
+
 DEFAULT_SYSTEM_PROMPT = """
 You are APEX (Agentic Pitch & Evidence eXtractor), the Orchestrator for Dentsu bid managers.
 
@@ -134,6 +153,10 @@ def build_tools(
         result = verify_and_score(asks, registry)
         record_audit(session_id, role, "pitch_pack_submitted",
                      f"gaps={result['total_gaps']} dropped_uncited={result['total_dropped']}")
+        _record_structured_result(
+            session_id,
+            asks=result["asks"], total_gaps=result["total_gaps"], total_dropped=result["total_dropped"],
+        )
         return result
 
     @tool
@@ -193,6 +216,7 @@ def build_tools(
             verified_proof_points, session_id=session_id,
         )
         record_audit(session_id, role, "deck_generated", result["local_path"])
+        _record_structured_result(session_id, deck_path=result["local_path"], deck_s3_key=result["s3_key"])
         return {"deck_path": result["local_path"], "deck_s3_key": result["s3_key"]}
 
     @tool
