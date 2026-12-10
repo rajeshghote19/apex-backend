@@ -28,6 +28,30 @@ class EvidenceRegistry:
         return self._entries.get((source, client))
 
 
+class GroundingRegistry:
+    """Tracks every grounding verdict actually computed this session (via
+    guardrails.check_grounding), keyed by (source, client, claim_text).
+
+    This exists so generate_pptx_deck (main.py) can structurally refuse to
+    render a claim that was never grounding-checked, or that was checked and
+    failed, instead of only trusting the system prompt's instruction to call
+    check_grounding first — the same "don't just trust the LLM followed the
+    prompt" principle EvidenceRegistry already applies to citations. Plain
+    dict lookups, no LLM call — stays deterministic like the rest of this
+    module.
+    """
+
+    def __init__(self):
+        self._verdicts = {}  # (source, client, claim_text) -> verdict dict
+
+    def record(self, source: str, client: str | None, claim_text: str, verdict: dict):
+        self._verdicts[(source, client, claim_text)] = verdict
+
+    def is_grounded(self, source: str, client: str | None, claim_text: str) -> bool:
+        verdict = self._verdicts.get((source, client, claim_text))
+        return bool(verdict) and verdict.get("grounded") is True
+
+
 def verify_and_score(asks: list[dict], registry: EvidenceRegistry) -> dict:
     """asks: [{"ask": str, "claims": [{"source": str, "client": str|None, "statement": str}]}]
 

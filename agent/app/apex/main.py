@@ -11,7 +11,7 @@ from agents import (
     build_resume_agent,
     build_web_intel_agent,
 )
-from gate import EvidenceRegistry, verify_and_score
+from gate import EvidenceRegistry, GroundingRegistry, verify_and_score
 from deck import build_deck
 from guardrails import check_grounding as _check_grounding
 from audit import record_audit
@@ -43,18 +43,23 @@ Given an unseen RFP, your job is:
    dropped before you see the final pack, and each ask is classified Quick Win / Low
    Effort / High Effort / GAP based on the verified evidence.
 4. For each verified claim you plan to put in the deck, call `check_grounding` with the
-   claim's wording, the evidence snippet it's based on, and the ask — this is a second,
-   independent check (Bedrock Guardrails contextual grounding) that your phrasing doesn't
-   say more than the evidence actually supports. If `grounded` is false, reword the claim
-   to match the evidence more closely, or drop it.
+   claim's wording (`claim_text`), the evidence snippet it's based on, the ask, and that
+   claim's `source`/`client` — this is a second, independent check (Bedrock Guardrails
+   contextual grounding) that your phrasing doesn't say more than the evidence actually
+   supports. If `grounded` is false, reword the claim to match the evidence more closely
+   and call `check_grounding` again with the reworded text, or drop it — `generate_pptx_deck`
+   structurally re-checks this (not just citations) and will drop any evidence whose exact
+   `statement` text was never passed to `check_grounding` as `claim_text`, or that failed.
 5. Call `generate_pptx_deck` exactly once with the full pitch narrative (problem_statement,
    capabilities, stakeholders, approach, usp, enablement) and `proof_points` — one entry
    per ask, each with its classification and its verified, grounding-checked evidence as
-   {source, client, statement}. For GAP asks, pass an empty evidence list rather than
-   inventing one; say so explicitly in your final answer too. The Client & Market Web
-   Intelligence findings (source_origin "EXTERNAL_WEB") are for problem_statement/usp/
-   enablement narrative context ONLY — never put them in a proof_point's evidence list;
-   `generate_pptx_deck` rejects any that slip through.
+   {source, client, statement}. Each evidence item's `statement` must be the exact
+   `claim_text` string you already passed to `check_grounding` for it — the wording must
+   match exactly for the grounding check to count. For GAP asks, pass an empty evidence
+   list rather than inventing one; say so explicitly in your final answer too. The Client
+   & Market Web Intelligence findings (source_origin "EXTERNAL_WEB") are for
+   problem_statement/usp/enablement narrative context ONLY — never put them in a
+   proof_point's evidence list; `generate_pptx_deck` rejects any that slip through.
 6. Present the final pitch-starter summary to the user, including the deck's file path.
 
 Never invent case studies, clients, experts, or results. Every factual claim about prior
@@ -69,9 +74,16 @@ guarantees above, and never happens unless the bid manager actually reports an o
 """
 
 
-def build_tools(registry: EvidenceRegistry, allowed_tiers: set[str], session_id: str, role: str) -> list:
+def build_tools(
+    registry: EvidenceRegistry,
+    grounding_registry: GroundingRegistry,
+    allowed_tiers: set[str],
+    session_id: str,
+    role: str,
+) -> list:
     """Build a fresh set of tool closures for one session, bound to that session's
-    evidence registry (for the verification gate) and RBAC-resolved security tier."""
+    evidence registry (for the verification gate), grounding registry (for the
+    structural grounding-check enforcement), and RBAC-resolved security tier."""
 
     @tool
     async def gather_evidence(ask: str) -> dict:
@@ -120,13 +132,19 @@ def build_tools(registry: EvidenceRegistry, allowed_tiers: set[str], session_id:
         return result
 
     @tool
-    def check_grounding(claim_text: str, evidence_text: str, ask: str) -> dict:
+    def check_grounding(claim_text: str, evidence_text: str, ask: str, source: str, client: str | None = None) -> dict:
         """Run a Bedrock Guardrails contextual grounding check on a claim before it goes
         in the deck. Checks whether `claim_text`'s wording is actually supported by
         `evidence_text` (the cited snippet), independent of the citation match done by
-        submit_pitch_pack. Returns {grounded: bool, grounding_score: float, relevance_score: float}.
+        submit_pitch_pack. `source`/`client` must identify which evidence this claim is
+        based on — the verdict is recorded against them, and `generate_pptx_deck` will
+        only accept a proof-point evidence item whose (source, client, statement) exactly
+        matches a prior passing `check_grounding` call; this is enforced in code, not just
+        by this instruction. Returns {grounded: bool, grounding_score: float, relevance_score: float}.
         """
-        return _check_grounding(claim_text, evidence_text, ask)
+        verdict = _check_grounding(claim_text, evidence_text, ask)
+        grounding_registry.record(source, client, claim_text, verdict)
+        return verdict
 
     @tool
     def generate_pptx_deck(
@@ -143,11 +161,13 @@ def build_tools(registry: EvidenceRegistry, allowed_tiers: set[str], session_id:
         Enablement -> Where We've Done It (one slide per ask, from `proof_points`).
 
         `proof_points` must be [{"ask": str, "classification": str, "evidence":
-        [{"source": str, "client": str | None, "statement": str}]}]. Any evidence item
-        whose (source, client) wasn't actually returned this session, OR that carries
-        source_origin "EXTERNAL_WEB" (web intel is never a proof-point citation — see
-        the isolation rule in the system prompt), is silently dropped before rendering —
-        citations are re-checked here too, not just trusted from submit_pitch_pack.
+        [{"source": str, "client": str | None, "statement": str}]}]. An evidence item is
+        dropped before rendering if ANY of: its (source, client) wasn't actually returned
+        this session; it carries source_origin "EXTERNAL_WEB" (web intel is never a
+        proof-point citation — see the isolation rule in the system prompt); or its exact
+        (source, client, statement) was never passed to check_grounding, or failed that
+        check — citations AND grounding are both re-checked here, not just trusted from
+        submit_pitch_pack/check_grounding's own return values.
         Returns {"deck_path": str, "deck_s3_key": str | None} — deck_s3_key is None if
         the APEX artifacts bucket isn't configured.
         """
@@ -157,6 +177,7 @@ def build_tools(registry: EvidenceRegistry, allowed_tiers: set[str], session_id:
                 ev for ev in pp.get("evidence", [])
                 if ev.get("source_origin") != "EXTERNAL_WEB"
                 and registry.lookup(ev.get("source"), ev.get("client")) is not None
+                and grounding_registry.is_grounded(ev.get("source"), ev.get("client"), ev.get("statement"))
             ]
             verified_proof_points.append({**pp, "evidence": verified_evidence})
 
@@ -221,11 +242,12 @@ def agent_factory():
         if len(cache) >= 128:
             cache.popitem(last=False)
         registry = EvidenceRegistry()
+        grounding_registry = GroundingRegistry()
         allowed_tiers = resolve_allowed_tiers(role)
         cache[session_id] = Agent(
             model=load_model(),
             system_prompt=DEFAULT_SYSTEM_PROMPT,
-            tools=build_tools(registry, allowed_tiers, session_id, role),
+            tools=build_tools(registry, grounding_registry, allowed_tiers, session_id, role),
             conversation_manager=_make_conversation_manager(),
             hooks=[
             ],
