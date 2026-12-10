@@ -12,6 +12,8 @@ from gate import EvidenceRegistry, verify_and_score
 from deck import build_deck
 from guardrails import check_grounding as _check_grounding
 from audit import record_audit
+from outcomes import record_claim_feedback as _record_claim_feedback
+from outcomes import record_pitch_outcome as _record_pitch_outcome
 
 app = BedrockAgentCoreApp()
 log = app.logger
@@ -49,6 +51,12 @@ Given an unseen RFP, your job is:
 Never invent case studies, clients, experts, or results. Every factual claim about prior
 work must trace to a tool result from this session — enforced by `submit_pitch_pack`
 (citation match) and `check_grounding` (wording doesn't overstate the evidence).
+
+After delivery, if the bid manager tells you which claims they kept or dropped from the
+final deck, call `record_claim_feedback`. If they later tell you whether the pitch was
+won or lost, call `record_pitch_outcome`. This feedback only re-ranks already-verified,
+real evidence for future similar RFPs — it never relaxes the citation or no-invention
+guarantees above, and never happens unless the bid manager actually reports an outcome.
 """
 
 
@@ -175,9 +183,33 @@ def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None, se
         record_audit(session_id, role, "deck_generated", path)
         return {"deck_path": path}
 
+    @tool
+    def record_claim_feedback(claims: list[dict]) -> dict:
+        """Record which cited claims the bid manager kept vs. dropped from the final deck.
+
+        `claims`: [{"source": str, "client": str | None, "kept": bool}]. Stored in the
+        outcomes table (PRD.md 9a) and used only to re-rank future retrieval among
+        already-verified real evidence — never to add or hide a match.
+        """
+        _record_claim_feedback(session_id, claims)
+        record_audit(session_id, role, "claim_feedback_recorded", f"{len(claims)} claims")
+        return {"recorded": len(claims)}
+
+    @tool
+    def record_pitch_outcome(result: str) -> dict:
+        """Record whether this pitch was won or lost. `result` must be 'won' or 'lost'.
+        Applies to every claim already recorded via record_claim_feedback this session.
+        """
+        if result not in ("won", "lost"):
+            raise ValueError("result must be 'won' or 'lost'")
+        _record_pitch_outcome(session_id, result)
+        record_audit(session_id, role, "pitch_outcome_recorded", result)
+        return {"recorded": result}
+
     return [
         query_case_studies, query_proposals, query_experts, web_search_client_intel,
         submit_pitch_pack, check_grounding, generate_pptx_deck,
+        record_claim_feedback, record_pitch_outcome,
     ]
 
 

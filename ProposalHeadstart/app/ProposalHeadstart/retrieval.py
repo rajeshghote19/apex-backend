@@ -118,7 +118,17 @@ class KnowledgeCorpus:
         matrix = index["matrix"]
         norms = np.linalg.norm(matrix, axis=1)
         norms[norms == 0] = 1.0
-        scores = (matrix @ query_vec) / norms
+        raw_scores = (matrix @ query_vec) / norms
+
+        # Feedback-loop re-ranking (PRD.md 9a): only reorders among chunks that cosine
+        # search already found relevant — never adds or hides a chunk, never substitutes
+        # for the min_score relevance bar below.
+        from outcomes import boost_map
+        boosts = boost_map()
+        scores = np.array([
+            raw_scores[i] * boosts.get((c["source"], c["client"]), 1.0)
+            for i, c in enumerate(index["chunks"])
+        ])
 
         candidates = np.argsort(-scores)
         results = []
