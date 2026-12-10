@@ -14,10 +14,13 @@ EvidenceRegistry) to enforce the "web intel is never a proof-point citation"
 isolation rule.
 """
 import asyncio
+import logging
 import os
 import re
 import urllib.parse
 import urllib.request
+
+logger = logging.getLogger(__name__)
 
 GATEWAY_URL = os.environ.get("AGENTCORE_GATEWAY_APEX_WEB_GATEWAY_URL")
 
@@ -80,7 +83,7 @@ async def _search_via_gateway(query: str, top_k: int) -> list[dict]:
             return tool_result.structuredContent or []
 
 
-def web_search_client_intel(query: str, top_k: int = 5) -> list[dict]:
+async def web_search_client_intel_async(query: str, top_k: int = 5) -> list[dict]:
     """Run a single on-demand web search for external market/industry context.
 
     Returns [] on no results or a network/gateway error rather than inventing
@@ -88,11 +91,25 @@ def web_search_client_intel(query: str, top_k: int = 5) -> list[dict]:
     """
     if GATEWAY_URL:
         try:
-            results = asyncio.run(_search_via_gateway(query, top_k))
+            results = await _search_via_gateway(query, top_k)
             return _tag(results)
         except Exception:
-            pass  # Gateway unreachable this call — fall through to local fallback, never raise
-    return _tag(_search_via_duckduckgo_fallback(query, top_k))
+            # Gateway unreachable/misconfigured this call — fall through to the
+            # local fallback, but log it: a silent swallow here would mean
+            # Phase 7e's real Gateway-routed search could be broken forever
+            # (bad auth, network, anything) with no visible symptom, since
+            # every failure mode looks identical to "fell back to DuckDuckGo".
+            logger.exception("Gateway web search failed; falling back to DuckDuckGo scrape")
+    # The DuckDuckGo scrape is blocking I/O — keep it off the event loop.
+    return _tag(await asyncio.to_thread(_search_via_duckduckgo_fallback, query, top_k))
+
+
+def web_search_client_intel(query: str, top_k: int = 5) -> list[dict]:
+    """Sync wrapper for CLI/script use only (see __main__ below). Never call
+    this from inside the agent — specialist tools use the async version
+    directly so this module never calls asyncio.run() from a context that
+    might already be running an event loop."""
+    return asyncio.run(web_search_client_intel_async(query, top_k))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import os
 from strands import Agent, tool
 
 from model.load import load_model
-from web_search import web_search_client_intel as _web_search_client_intel
+from web_search import web_search_client_intel_async as _web_search_client_intel_async
 from agents.common import report_findings_tool
 
 _PROMPT_PATH = os.path.join(os.path.dirname(__file__), "prompt.md")
@@ -20,7 +20,7 @@ def build_web_intel_agent():
     box: dict = {}
 
     @tool
-    def web_search_client_intel(query: str, top_k: int = 5) -> list[dict]:
+    async def web_search_client_intel(query: str, top_k: int = 5) -> list[dict]:
         """Run a single on-demand web search for external market/industry
         context. Results are tagged source_origin="EXTERNAL_WEB" and are for
         problem_statement/usp/enablement narrative context ONLY — they are
@@ -28,7 +28,7 @@ def build_web_intel_agent():
         cite-able: this tool never registers results in the session's
         citation registry). Returns [] on no results or a network error.
         """
-        return _web_search_client_intel(query, top_k=top_k)
+        return await _web_search_client_intel_async(query, top_k=top_k)
 
     agent = Agent(
         model=load_model(),
