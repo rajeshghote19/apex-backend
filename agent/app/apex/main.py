@@ -42,6 +42,14 @@ def _record_structured_result(session_id: str, **fields):
 def get_structured_result(session_id: str) -> dict | None:
     return _structured_results.get(session_id)
 
+
+def _record_progress(session_id: str, stage: str, detail: str = ""):
+    """Lightweight current-stage marker for api.py's polling GET to surface
+    while a run is still "pending" — piggybacks on the same bounded LRU dict
+    as the final structured result, keyed by the same session_id, so there's
+    no second bookkeeping structure to keep in sync."""
+    _record_structured_result(session_id, stage=stage, stage_detail=detail)
+
 DEFAULT_SYSTEM_PROMPT = """
 You are APEX (Agentic Pitch & Evidence eXtractor), the Orchestrator for Dentsu bid managers.
 
@@ -60,7 +68,11 @@ Given an unseen RFP, your job is:
 3. When you've gathered evidence for every ask, call `submit_pitch_pack` exactly once
    with the full list of asks and the claims you want to make for each, citing the
    `citation_key` (plus `source`/`client` for display) a specialist actually reported via
-   `gather_evidence`. `submit_pitch_pack` runs a deterministic verification gate: any
+   `gather_evidence`. For each claim, also copy that matching evidence's `reasoning`
+   (one short sentence, as returned by `gather_evidence`) into the claim's `reasoning`
+   field — this is surfaced to the bid manager as a hover tooltip on the relevance score,
+   never gate-verified like `citation_key` is. `submit_pitch_pack` runs a deterministic
+   verification gate: any
    claim whose `citation_key` doesn't match something actually returned this session is
    dropped before you see the final pack, and each ask is classified Quick Win / Low
    Effort / High Effort / GAP based on the verified evidence. For any ask that looks
@@ -124,6 +136,9 @@ def build_tools(
         str} or {"error": str} if that one specialist failed — a failed specialist
         never blocks the other three.
         """
+        record_audit(session_id, role, "evidence_gather_started", ask)
+        _record_progress(session_id, "evidence_gather_started", ask)
+
         cred_agent, cred_box = build_credentials_agent(registry, allowed_tiers)
         prop_agent, prop_box = build_proposal_agent(registry, allowed_tiers)
         res_agent, res_box = build_resume_agent(registry)
@@ -142,6 +157,12 @@ def build_tools(
                 results[key] = {"error": str(outcome)}
             else:
                 results[key] = boxes[key].get("result", {"matches": [], "gap": True, "reasoning": "no structured result reported"})
+
+        detail = f"{ask}: " + ", ".join(
+            f"{k}={'error' if 'error' in v else ('gap' if v.get('gap') else 'ok')}" for k, v in results.items()
+        )
+        record_audit(session_id, role, "evidence_gather_completed", detail)
+        _record_progress(session_id, "evidence_gather_completed", detail)
         return results
 
     @tool
@@ -150,7 +171,9 @@ def build_tools(
 
         `asks` must be a list of {"ask": str, "claims": [{"source": str,
         "client": str | None, "statement": str, "citation_key": str (optional but
-        preferred — copy verbatim from the matching gather_evidence result)}],
+        preferred — copy verbatim from the matching gather_evidence result),
+        "reasoning": str (optional — copy verbatim from the matching gather_evidence
+        match, one short sentence; never gate-verified, surfaced as a UI tooltip)}],
         "web_intel_matches": [...] (optional — only for asks likely to GAP or have
         claims dropped; copy the relevant gather_evidence web_intel matches verbatim,
         for reference only, never treated as verified evidence)}. Every claim is checked
@@ -160,9 +183,12 @@ def build_tools(
         Low Effort / High Effort / GAP. Call this exactly once, after gathering evidence
         for every ask.
         """
+        record_audit(session_id, role, "pitch_pack_submission_started", f"{len(asks)} asks")
+        _record_progress(session_id, "pitch_pack_submission_started")
         result = verify_and_score(asks, registry)
         record_audit(session_id, role, "pitch_pack_submitted",
                      f"gaps={result['total_gaps']} dropped_uncited={result['total_dropped']}")
+        _record_progress(session_id, "pitch_pack_submitted")
         _record_structured_result(
             session_id,
             asks=result["asks"], total_gaps=result["total_gaps"], total_dropped=result["total_dropped"],
@@ -182,6 +208,9 @@ def build_tools(
         """
         verdict = _check_grounding(claim_text, evidence_text, ask)
         grounding_registry.record(source, client, claim_text, verdict)
+        detail = f"source={source} client={client} grounded={verdict.get('grounded')}"
+        record_audit(session_id, role, "grounding_checked", detail)
+        _record_progress(session_id, "grounding_checked", detail)
         return verdict
 
     @tool
@@ -211,6 +240,8 @@ def build_tools(
         Returns {"deck_path": str, "deck_s3_key": str | None} — deck_s3_key is None if
         the APEX artifacts bucket isn't configured.
         """
+        record_audit(session_id, role, "deck_generation_started", f"{len(proof_points)} proof points")
+        _record_progress(session_id, "deck_generation_started")
         verified_proof_points = []
         for pp in proof_points:
             verified_evidence = [
@@ -226,6 +257,7 @@ def build_tools(
             verified_proof_points, session_id=session_id,
         )
         record_audit(session_id, role, "deck_generated", result["local_path"])
+        _record_progress(session_id, "deck_generation_completed")
         _record_structured_result(session_id, deck_path=result["local_path"], deck_s3_key=result["s3_key"])
         return {"deck_path": result["local_path"], "deck_s3_key": result["s3_key"]}
 
@@ -367,6 +399,7 @@ async def invoke(payload, context):
         role = resolve_role(None)
     agent = get_or_create_agent(session_id, role=role)
     record_audit(session_id, role, "invoke")
+    _record_progress(session_id, "invoke")
 
     prompt = _extract_prompt(payload)
 

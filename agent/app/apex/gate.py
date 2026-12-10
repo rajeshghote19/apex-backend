@@ -88,7 +88,10 @@ def verify_and_score(asks: list[dict], registry: EvidenceRegistry) -> dict:
             if evidence is None:
                 dropped.append(claim)
                 continue
-            verified_claims.append({**claim, "score": evidence.get("score")})
+            # `reasoning` is the orchestrator's own carried-through wording (same
+            # trust level as `statement`), surfaced as a UI hover tooltip — never
+            # gate-verified, unlike `score`/`source` which come from `evidence`.
+            verified_claims.append({**claim, "score": evidence.get("score"), "reasoning": claim.get("reasoning")})
 
         if not verified_claims:
             classification = "GAP — no verified evidence; route to future-scope/market-research"
