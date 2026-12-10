@@ -106,6 +106,11 @@ def verify_and_score(asks: list[dict], registry: EvidenceRegistry) -> dict:
             "verified_claims": verified_claims,
             "dropped_uncited_claims": dropped,
             "classification": classification,
+            # Carried through verbatim from the orchestrator's input, never
+            # gate-verified — external search results (source_origin
+            # "EXTERNAL_WEB") offered as reference precedent for a gap/dropped
+            # ask, never counted as cited evidence or deck proof points.
+            "web_intel_matches": item.get("web_intel_matches", []),
         })
 
     return {

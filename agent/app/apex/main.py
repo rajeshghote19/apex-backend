@@ -63,7 +63,14 @@ Given an unseen RFP, your job is:
    `gather_evidence`. `submit_pitch_pack` runs a deterministic verification gate: any
    claim whose `citation_key` doesn't match something actually returned this session is
    dropped before you see the final pack, and each ask is classified Quick Win / Low
-   Effort / High Effort / GAP based on the verified evidence.
+   Effort / High Effort / GAP based on the verified evidence. For any ask that looks
+   likely to end up a GAP or have claims dropped (weak or no matches from
+   `gather_evidence`), also include that ask's `web_intel` matches (source_origin
+   "EXTERNAL_WEB" — e.g. other orgs' public use cases/case studies for a similar ask) as
+   `web_intel_matches` on that ask's entry in `asks`. These are carried through for
+   reference only — never treated as cited evidence, never eligible for
+   `generate_pptx_deck`'s proof-point evidence, and never require a second
+   `submit_pitch_pack` call.
 4. For each verified claim you plan to put in the deck, call `check_grounding` with the
    claim's wording (`claim_text`), the evidence snippet it's based on, the ask, and that
    claim's `source`/`client` — this is a second, independent check (Bedrock Guardrails
@@ -143,12 +150,15 @@ def build_tools(
 
         `asks` must be a list of {"ask": str, "claims": [{"source": str,
         "client": str | None, "statement": str, "citation_key": str (optional but
-        preferred — copy verbatim from the matching gather_evidence result)}]}. Every
-        claim is checked against everything actually returned via gather_evidence this
-        session (matched by `citation_key` if given, else reconstructed from
-        `source`/`client`) — anything that doesn't match is dropped. Each ask is then
-        classified Quick Win / Low Effort / High Effort / GAP. Call this exactly once,
-        after gathering evidence for every ask.
+        preferred — copy verbatim from the matching gather_evidence result)}],
+        "web_intel_matches": [...] (optional — only for asks likely to GAP or have
+        claims dropped; copy the relevant gather_evidence web_intel matches verbatim,
+        for reference only, never treated as verified evidence)}. Every claim is checked
+        against everything actually returned via gather_evidence this session (matched
+        by `citation_key` if given, else reconstructed from `source`/`client`) —
+        anything that doesn't match is dropped. Each ask is then classified Quick Win /
+        Low Effort / High Effort / GAP. Call this exactly once, after gathering evidence
+        for every ask.
         """
         result = verify_and_score(asks, registry)
         record_audit(session_id, role, "pitch_pack_submitted",
