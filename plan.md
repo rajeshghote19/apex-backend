@@ -9,7 +9,7 @@ The real case-study/proposal/resume library lives in **`s3://rfp-db-nxt/`**:
 | Prefix | Contents | Count |
 |---|---|---|
 | `s3://rfp-db-nxt/CaseStudy/` | Case studies / credentials (`Credential-*.docx`) | 261 files |
-| `s3://rfp-db-nxt/Proposal_Headstart/` | Past proposal responses (`ProposalResponse-*.docx`) | 41 files |
+| `s3://rfp-db-nxt/Proposal Responses/` | Past proposal responses (`ProposalResponse-*.docx`) | 41 files (corrected from this plan's original guess of `Proposal_Headstart/`) |
 | `s3://rfp-db-nxt/Resumes/` | Employee resumes | 30 files |
 | `s3://rfp-db-nxt/Testing RFPs/` | Held-out RFPs for testing the end-to-end flow | 5 files (`Request-for-Proposal-1..5.docx`) — uploaded after this plan was first written |
 
@@ -30,31 +30,38 @@ Goal: prove the core retrieval + citation loop on real data, end to end, without
 - Verified end to end against `s3://rfp-db-nxt/Testing RFPs/Request-for-Proposal-1.docx` (a real CRM/email-delivery RFP): the agent extracted 8 evaluation areas, ran 13 `query_case_studies` searches, cited every case study by source filename + client (e.g. "Credential-23.docx, client: a Leading IT Solutions and Services Provider"), and explicitly called out gaps ("No matching case study found for...") instead of inventing matches.
 - No scoring gate, no pptx yet — plain-text cited summary, per scope.
 
-## Phase 2 — Core capabilities
+## Phase 2 — Core capabilities (done)
 Goal: complete the multi-agent fan-out and add the no-hallucination guarantee structurally.
 
-- Add Proposal Strategy Agent (41 proposals, same KB pattern).
-- Add Resume & SME Agent against RDS Postgres (`query_experts_sql`) — invoke `aws-agents:agents-connect` for the Gateway target and SQL tool.
-- Add Client & Market Web Agent (`web_search_client_intel`).
-- Build the **Deterministic Verification & Scoring Gate**: citation check, gap detection (routes to future-scope path), Quick Win/High/Low Effort composite scoring. Keep this as plain code, not an LLM call, per architecture.md.
-- Add the RBAC pre-retrieval gate on the Orchestrator → invoke `aws-agents:agents-harden` for the role-based access pattern and `aws-agents:agents-connect` for any Cedar policy on Gateway tools.
-- Use `aws-agents:agents-build` for the multi-agent orchestration pattern (parallel dispatch, result aggregation).
+- Added Proposal Strategy Agent (`query_proposals`) — same Titan V2 + cosine search pattern as Credentials, over all 41 real proposals (192 chunks).
+- Added Resume & SME Agent (`query_experts`) — SQL keyword matching over all 30 real resumes in SQLite (`experts_db.py`), per architecture.md section 3's staging note (RDS Postgres is a later swap, not a Phase 2 blocker).
+- Added Client & Market Web Agent (`web_search_client_intel`) — live DuckDuckGo lite search (POST to `lite.duckduckgo.com/lite/`), no API key needed.
+- Built the **Deterministic Verification & Scoring Gate** (`gate.py`) — plain Python, not an LLM call. The Orchestrator submits all its claims via a new `submit_pitch_pack` tool; the gate checks every claim's `(source, client)` against an `EvidenceRegistry` of everything actually returned by a tool this session, drops anything that doesn't match, and classifies each RFP ask as Quick Win / Low Effort / High Effort / GAP from the surviving evidence.
+- Added the RBAC pre-retrieval gate (`resolve_allowed_sectors` in `main.py`) — sector filtering happens inside the search call itself, before results return. Currently permissive for every role, since the real library has no restricted-sector metadata yet (no `.metadata.json` sidecars exist in S3) — the hook is structurally in place for when that metadata is added.
+- Multi-agent orchestration is a single Strands Agent with 5 tools (4 specialists + the gate) rather than 4 separate agent processes — simpler to run/debug for the MVP and still gives the full fan-out behavior; true separate AgentCore Runtime agents per specialist is a Phase 3+ option if needed.
+- Verified end to end against `Request-for-Proposal-1.docx`: 6 asks extracted, 23 tool calls across all four specialists, final pack scored 2 Quick Win / 4 Low Effort / 0 Gaps from verified evidence only.
 
-## Phase 3 — Output & polish
+## Phase 3 — Output & polish (done)
 Goal: turn verified evidence into the actual pitch deck deliverable.
 
-- Deck & Narrative Synthesizer: structured JSON matching the pitch outline (problem statement, capabilities, stakeholders, approach, USP, enablement, proof points).
-- `generate_pptx_deck` tool via AgentCore Code Interpreter + `python-pptx` — invoke `aws-agents:agents-connect` for wiring the Code Interpreter tool.
-- Bedrock Guardrails contextual grounding check on the synthesized narrative before deck generation.
-- Observability: OTel traces across all agents, CloudWatch dashboards, RDS `audit_log` — invoke `aws-agents:agents-optimize`.
-- End-to-end test: unseen RFP → full pptx + evidence log, matching the flow in [flow.md](./flow.md).
+- Deck & Narrative Synthesizer (`deck.py`): structured args matching the pitch outline (problem statement, capabilities, stakeholders, approach, USP, enablement, proof points), rendered straight to `.pptx` with `python-pptx` in-process — a stand-in for the AgentCore Code Interpreter execution environment (same library, same output; swapping the execution environment later doesn't change the deck structure).
+- `generate_pptx_deck` tool re-validates every proof point's citation against the session's evidence registry before rendering — defense in depth beyond `submit_pitch_pack`.
+- Bedrock Guardrails contextual grounding check (`guardrails.py`): created a real dedicated Guardrail (`ProposalHeadstartGroundingGuardrail`, id in `agentcore/.env.local`, gitignored) with a contextual grounding policy. `check_grounding` is a second, independent check — confirms a claim's wording doesn't overstate what the cited evidence snippet says, separate from the citation-match check in `gate.py`.
+- Observability: OTel traces come from the AgentCore Runtime scaffold automatically (no extra wiring needed); `audit.py` adds a SQLite `audit_log` (invoke / pitch_pack_submitted / deck_generated events per session+role) as the architecture's RDS-staged audit trail.
+- End-to-end test against `Request-for-Proposal-1.docx`: 15 retrieval calls, `submit_pitch_pack` (0 gaps, 0 dropped claims), 9 `check_grounding` calls, then a real 13-slide `.pptx` with every proof point cited.
 
-## Phase 4 — Stretch (post-workshop)
-- **Feedback / memory loop:** let bid managers mark kept/dropped claims and record win/loss outcomes; write to a new RDS `outcomes` table and/or AgentCore Memory; use it to re-rank Credentials/Proposal/Resume retrieval for future RFPs in similar sectors. Invoke `aws-agents:agents-build` for the memory wiring. Does not relax citation/no-invention guarantees — re-ranks only among already-verified evidence. Needs the org to agree on what counts as reliable outcome signal before it's trustworthy.
-- Scalability roadmap: concurrency limits, KB re-indexing cadence as the case-study library grows.
-- Multi-tenant RBAC if extended beyond a single org.
-- Sector- and geography-wise capability indexing in the KB metadata, surfaced in search.
-- Deeper external market-research integration (beyond a single on-demand search pass).
+## Phase 4 — Stretch (done)
+- **Feedback / memory loop** (`outcomes.py`): bid managers mark kept/dropped claims and record win/loss outcomes via `record_claim_feedback`/`record_pitch_outcome`; stored in a SQLite `outcomes` table (RDS-staged like `experts_db.py`/`audit.py`). `retrieval.py`'s `KnowledgeCorpus.search` applies the resulting boost/penalty to cosine scores before ranking — re-ranks only among chunks cosine search already found relevant, never adds or hides a match. Verified directly: marking a case study kept+won moved it to the top of a repeat search; marking another dropped correctly lowered its score without a later "won" signal masking that penalty (a bug the first test caught and a follow-up fix corrected — a dropped claim shouldn't be credited for a win it wasn't part of).
+- Not yet done (true stretch, beyond this session): scalability roadmap (concurrency limits, KB re-indexing cadence), multi-tenant RBAC, sector/geography capability indexing surfaced in a UI, deeper external market-research integration beyond a single on-demand search pass.
+
+## What's still a stand-in, not the real thing
+Documented here so nothing is mistaken for production-ready:
+- Retrieval uses Titan V2 embeddings + in-process cosine search, not a real Bedrock Knowledge Base + OpenSearch Serverless.
+- Resume/expert matching and the audit log use local SQLite, not RDS Postgres (architecture.md section 3 anticipated this staging).
+- `web_search_client_intel` scrapes DuckDuckGo's lite HTML endpoint directly — fine for a workshop MVP, but a production build should use a stable search API (Tavily, Bing, etc.) with an SLA.
+- Deck generation runs `python-pptx` in-process, not via AgentCore Code Interpreter.
+- RBAC pre-retrieval filtering is structurally wired (`resolve_allowed_sectors`) but currently permissive for every role — the real library has no restricted-sector metadata yet.
+- No frontend UI yet — everything is tested by invoking the agent's `main.py` entrypoint directly in-process; no `agentcore deploy` has been run.
 
 ## When something breaks
 Per the workshop's standing guidance: invoke `aws-agents:agents-debug` first for any error, wrong answer, or tool failure, rather than guessing. Use `aws-agents:agents-deploy` specifically for CDK/IAM/deploy failures once past local dev.
