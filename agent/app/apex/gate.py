@@ -13,19 +13,33 @@ LOW_EFFORT_THRESHOLD = 1
 HIGH_CONFIDENCE = 50  # 0-100 scale (Phase 7a: KB relevance score * 100), not the old 0-1 cosine scale
 
 
+def make_citation_key(source: str | None, client: str | None = None, name: str | None = None) -> str:
+    """Canonical join key for 'this piece of evidence' — the one place this
+    join logic lives, so EvidenceRegistry and the orchestrator's own claims
+    can never drift on how `client` vs. a resume's `name` gets reconciled.
+    (Some specialists' matches have no real `client` concept — e.g. resume
+    matches use `name` — `client` wins if both happen to be present.)"""
+    return f"{source}::{client or name or ''}"
+
+
 class EvidenceRegistry:
-    """Tracks every (source, client) pair actually returned by a tool this session."""
+    """Tracks every piece of evidence actually returned by a tool this
+    session, keyed by make_citation_key(...)."""
 
     def __init__(self):
-        self._entries = {}  # (source, client) -> evidence dict
+        self._entries = {}  # citation_key -> evidence dict
 
     def record(self, results: list[dict]):
         for r in results:
-            key = (r.get("source"), r.get("client") or r.get("name"))
-            self._entries[key] = r
+            key = make_citation_key(r.get("source"), r.get("client"), r.get("name"))
+            self._entries[key] = {**r, "citation_key": key}
 
-    def lookup(self, source: str, client: str | None):
-        return self._entries.get((source, client))
+    def lookup(self, source: str | None = None, client: str | None = None, citation_key: str | None = None):
+        """Look up by an explicit `citation_key` (preferred — the orchestrator
+        should copy this verbatim from what gather_evidence returned) or,
+        failing that, by reconstructing the key from `source`/`client`."""
+        key = citation_key or make_citation_key(source, client)
+        return self._entries.get(key)
 
 
 class GroundingRegistry:
@@ -53,12 +67,14 @@ class GroundingRegistry:
 
 
 def verify_and_score(asks: list[dict], registry: EvidenceRegistry) -> dict:
-    """asks: [{"ask": str, "claims": [{"source": str, "client": str|None, "statement": str}]}]
+    """asks: [{"ask": str, "claims": [{"source": str, "client": str|None,
+    "statement": str, "citation_key": str (optional)}]}]
 
-    For each ask, drops any claim whose (source, client) wasn't actually returned
-    by a tool this session, flags the ask as a gap if nothing survives, and
-    computes a Quick Win / Low Effort / High Effort classification from the
-    surviving evidence's tool-reported relevance score.
+    For each ask, drops any claim that wasn't actually returned by a tool
+    this session (matched by `citation_key` if the claim supplies one,
+    else reconstructed from `source`/`client`), flags the ask as a gap if
+    nothing survives, and computes a Quick Win / Low Effort / High Effort
+    classification from the surviving evidence's tool-reported relevance score.
     """
     verified_asks = []
     for item in asks:
@@ -66,7 +82,9 @@ def verify_and_score(asks: list[dict], registry: EvidenceRegistry) -> dict:
         verified_claims = []
         dropped = []
         for claim in item.get("claims", []):
-            evidence = registry.lookup(claim.get("source"), claim.get("client"))
+            evidence = registry.lookup(
+                claim.get("source"), claim.get("client"), citation_key=claim.get("citation_key"),
+            )
             if evidence is None:
                 dropped.append(claim)
                 continue

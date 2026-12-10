@@ -1,6 +1,8 @@
 """Shared helper for every specialist agent's structured-output tool."""
 from strands import tool
 
+from gate import make_citation_key
+
 
 def report_findings_tool(box: dict):
     @tool
@@ -15,7 +17,18 @@ def report_findings_tool(box: dict):
         enough on its own — always set `gap` explicitly). `reasoning` here is
         your overall one-sentence summary of this search.
         """
-        box["result"] = {"matches": matches, "gap": gap, "reasoning": reasoning}
+        # Computed here, in code, not by the LLM — every match gets a
+        # citation_key the orchestrator can copy verbatim into its later
+        # claims/evidence instead of having to correctly reconstruct
+        # client-vs-name semantics itself (the resume specialist's matches
+        # use `client` to carry the candidate's name; this derives the same
+        # join key make_citation_key always uses, regardless of which field
+        # a given specialist happens to populate).
+        enriched = [
+            {**m, "citation_key": make_citation_key(m.get("source"), m.get("client"), m.get("name"))}
+            for m in matches
+        ]
+        box["result"] = {"matches": enriched, "gap": gap, "reasoning": reasoning}
         return {"recorded": True}
 
     return report_findings

@@ -31,15 +31,18 @@ Given an unseen RFP, your job is:
 2. For each distinct ask, call `gather_evidence` exactly once. It dispatches all four
    specialist agents (Credentials & Case Study, Proposal Strategy, Resume & SME Matching,
    Client & Market Web Intelligence) in parallel and returns each one's structured
-   findings — matches with `source`, `client`, `score`, and `reasoning`, or `gap: true`
-   if that specialist found nothing. A specialist can fail independently (e.g. a
-   transient tool error) without blocking the other three; treat a failed specialist as
-   a gap for that evidence type, not a hard error for the whole ask.
+   findings — matches with `source`, `client`, `score`, `reasoning`, and `citation_key`
+   (a precomputed string identifying this exact piece of evidence — copy it verbatim into
+   your later claims/evidence rather than trying to reconstruct `client` vs. a candidate's
+   name yourself; this matters especially for resume matches, where `client` actually holds
+   the candidate's name), or `gap: true` if that specialist found nothing. A specialist can
+   fail independently (e.g. a transient tool error) without blocking the other three; treat
+   a failed specialist as a gap for that evidence type, not a hard error for the whole ask.
 3. When you've gathered evidence for every ask, call `submit_pitch_pack` exactly once
    with the full list of asks and the claims you want to make for each, citing the
-   `source` (and `client`, if applicable) a specialist actually reported via
+   `citation_key` (plus `source`/`client` for display) a specialist actually reported via
    `gather_evidence`. `submit_pitch_pack` runs a deterministic verification gate: any
-   claim whose (source, client) doesn't match something actually returned this session is
+   claim whose `citation_key` doesn't match something actually returned this session is
    dropped before you see the final pack, and each ask is classified Quick Win / Low
    Effort / High Effort / GAP based on the verified evidence.
 4. For each verified claim you plan to put in the deck, call `check_grounding` with the
@@ -120,11 +123,13 @@ def build_tools(
         """Submit the final pitch pack for deterministic verification and scoring.
 
         `asks` must be a list of {"ask": str, "claims": [{"source": str,
-        "client": str | None, "statement": str}]}. Every claim's (source, client) is
-        checked against everything actually returned via gather_evidence this session —
-        anything that doesn't match is dropped. Each ask is then classified Quick Win /
-        Low Effort / High Effort / GAP. Call this exactly once, after gathering evidence
-        for every ask.
+        "client": str | None, "statement": str, "citation_key": str (optional but
+        preferred — copy verbatim from the matching gather_evidence result)}]}. Every
+        claim is checked against everything actually returned via gather_evidence this
+        session (matched by `citation_key` if given, else reconstructed from
+        `source`/`client`) — anything that doesn't match is dropped. Each ask is then
+        classified Quick Win / Low Effort / High Effort / GAP. Call this exactly once,
+        after gathering evidence for every ask.
         """
         result = verify_and_score(asks, registry)
         record_audit(session_id, role, "pitch_pack_submitted",
@@ -161,13 +166,15 @@ def build_tools(
         Enablement -> Where We've Done It (one slide per ask, from `proof_points`).
 
         `proof_points` must be [{"ask": str, "classification": str, "evidence":
-        [{"source": str, "client": str | None, "statement": str}]}]. An evidence item is
-        dropped before rendering if ANY of: its (source, client) wasn't actually returned
-        this session; it carries source_origin "EXTERNAL_WEB" (web intel is never a
-        proof-point citation — see the isolation rule in the system prompt); or its exact
-        (source, client, statement) was never passed to check_grounding, or failed that
-        check — citations AND grounding are both re-checked here, not just trusted from
-        submit_pitch_pack/check_grounding's own return values.
+        [{"source": str, "client": str | None, "statement": str, "citation_key": str
+        (optional but preferred)}]}]. An evidence item is dropped before rendering if
+        ANY of: it wasn't actually returned this session (matched by `citation_key` if
+        given, else reconstructed from `source`/`client`); it carries source_origin
+        "EXTERNAL_WEB" (web intel is never a proof-point citation — see the isolation
+        rule in the system prompt); or its exact (source, client, statement) was never
+        passed to check_grounding, or failed that check — citations AND grounding are
+        both re-checked here, not just trusted from submit_pitch_pack/check_grounding's
+        own return values.
         Returns {"deck_path": str, "deck_s3_key": str | None} — deck_s3_key is None if
         the APEX artifacts bucket isn't configured.
         """
@@ -176,7 +183,7 @@ def build_tools(
             verified_evidence = [
                 ev for ev in pp.get("evidence", [])
                 if ev.get("source_origin") != "EXTERNAL_WEB"
-                and registry.lookup(ev.get("source"), ev.get("client")) is not None
+                and registry.lookup(ev.get("source"), ev.get("client"), citation_key=ev.get("citation_key")) is not None
                 and grounding_registry.is_grounded(ev.get("source"), ev.get("client"), ev.get("statement"))
             ]
             verified_proof_points.append({**pp, "evidence": verified_evidence})
