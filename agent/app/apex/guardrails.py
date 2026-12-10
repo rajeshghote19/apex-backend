@@ -13,8 +13,8 @@ import os
 
 import boto3
 
-GUARDRAIL_ID = os.environ.get("APEX_GUARDRAIL_ID", "elpkrk2tng99")
-GUARDRAIL_VERSION = os.environ.get("APEX_GUARDRAIL_VERSION", "DRAFT")
+GUARDRAIL_ID = os.environ.get("APEX_GUARDRAIL_ID")
+GUARDRAIL_VERSION = os.environ.get("APEX_GUARDRAIL_VERSION")
 
 _client = None
 
@@ -34,6 +34,11 @@ def check_grounding(claim_text: str, evidence_text: str, ask: str) -> dict:
     only here, since a deck bullet legitimately restates evidence rather than
     directly answering the ask as a question.
     """
+    if not GUARDRAIL_ID or not GUARDRAIL_VERSION:
+        raise RuntimeError(
+            "APEX_GUARDRAIL_ID / APEX_GUARDRAIL_VERSION are not set — configure "
+            "the ApexGroundingGuardrail in agentcore/.env.local"
+        )
     resp = _bedrock_runtime().apply_guardrail(
         guardrailIdentifier=GUARDRAIL_ID,
         guardrailVersion=GUARDRAIL_VERSION,

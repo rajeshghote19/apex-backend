@@ -25,7 +25,9 @@ import time
 import boto3
 import botocore.exceptions
 
-REGION = boto3.Session().region_name or "us-west-2"
+REGION = boto3.Session().region_name
+if not REGION:
+    raise RuntimeError("AWS region not configured — set AWS_REGION/AWS_DEFAULT_REGION or run `aws configure`")
 ACCOUNT_ID = boto3.client("sts").get_caller_identity()["Account"]
 
 COLLECTION_NAME = "apex-kb-collection"
@@ -36,9 +38,9 @@ VECTOR_INDEX_NAME = "apex-kb-index"
 EMBED_MODEL_ARN = f"arn:aws:bedrock:{REGION}::foundation-model/amazon.titan-embed-text-v2:0"
 VECTOR_DIM = 1024
 
-aoss = boto3.client("opensearchserverless", region_name=REGION)
-iam = boto3.client("iam", region_name=REGION)
-bedrock_agent = boto3.client("bedrock-agent", region_name=REGION)
+aoss = boto3.client("opensearchserverless")
+iam = boto3.client("iam")
+bedrock_agent = boto3.client("bedrock-agent")
 
 
 def ensure_security_policies():

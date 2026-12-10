@@ -68,9 +68,6 @@ guarantees above, and never happens unless the bid manager actually reports an o
 """
 
 
-_INLINE_FUNCTION_NAMES = set()
-
-
 def build_tools(registry: EvidenceRegistry, allowed_tiers: set[str], session_id: str, role: str) -> list:
     """Build a fresh set of tool closures for one session, bound to that session's
     evidence registry (for the verification gate) and RBAC-resolved security tier."""
@@ -277,29 +274,6 @@ def _extract_prompt(payload: dict):
     if not isinstance(prompt, str):
         raise ValueError("prompt must be a string")
     return prompt
-
-
-def _has_inline_function_call(messages) -> bool:
-    """Return True if messages contains an assistant toolUse for an inline function tool."""
-    if not _INLINE_FUNCTION_NAMES or not isinstance(messages, list):
-        return False
-    for msg in messages:
-        if msg.get("role") == "assistant":
-            for block in msg.get("content", []):
-                if isinstance(block, dict) and block.get("toolUse", {}).get("name") in _INLINE_FUNCTION_NAMES:
-                    return True
-    return False
-
-
-def _is_inline_function_call(event: dict) -> bool:
-    """Check if a contentBlockStart event is for an inline function tool."""
-    if not _INLINE_FUNCTION_NAMES:
-        return False
-    cbs = event.get("contentBlockStart", {})
-    start = cbs.get("start", {})
-    tool_use = start.get("toolUse") if isinstance(start, dict) else None
-    return tool_use is not None and tool_use.get("name") in _INLINE_FUNCTION_NAMES
-
 
 
 @app.entrypoint

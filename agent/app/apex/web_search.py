@@ -63,7 +63,9 @@ async def _search_via_gateway(query: str, top_k: int) -> list[dict]:
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
 
-    region = boto3.Session().region_name or "us-west-2"
+    region = boto3.Session().region_name
+    if not region:
+        raise RuntimeError("AWS region not configured — set AWS_REGION/AWS_DEFAULT_REGION or run `aws configure`")
     creds = boto3.Session().get_credentials()
 
     def _sigv4_headers(method: str, url: str, body: bytes) -> dict:
