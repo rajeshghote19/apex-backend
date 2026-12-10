@@ -2,6 +2,7 @@ from typing import Any
 from collections import OrderedDict
 from strands import Agent, tool
 import asyncio
+import time
 from strands.agent.conversation_manager.null_conversation_manager import NullConversationManager
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 from model.load import load_model
@@ -11,7 +12,7 @@ from agents import (
     build_resume_agent,
     build_web_intel_agent,
 )
-from gate import EvidenceRegistry, GroundingRegistry, verify_and_score
+from gate import EvidenceRegistry, GroundingRegistry, verify_and_score, HIGH_CONFIDENCE
 from deck import build_deck
 from guardrails import check_grounding as _check_grounding
 from audit import record_audit
@@ -41,6 +42,49 @@ def _record_structured_result(session_id: str, **fields):
 
 def get_structured_result(session_id: str) -> dict | None:
     return _structured_results.get(session_id)
+
+
+MAX_SPECIALIST_RETRIES = 3
+
+
+def _is_weak_specialist_result(result: dict) -> bool:
+    """Deterministic pre-gate validation check — same spirit as the
+    Verification & Scoring Gate (gate.py), run one layer earlier: a
+    specialist's result needs a retry if it errored outright, reported an
+    explicit gap, or every match it found scores below the same
+    HIGH_CONFIDENCE bar gate.verify_and_score later uses for Quick Win
+    classification. A weak-but-nonempty result is still retried — the goal is
+    to give the orchestrator the strongest evidence available, not just any."""
+    if "error" in result:
+        return True
+    if result.get("gap"):
+        return True
+    scores = [m.get("score") or 0 for m in result.get("matches", [])]
+    return bool(scores) and max(scores) < HIGH_CONFIDENCE
+
+
+def _merge_specialist_results(base: dict, retry: dict) -> dict:
+    """Appends a retry attempt's matches onto the prior attempt's rather than
+    replacing them — a retry that finds *some* evidence shouldn't discard a
+    weaker-but-real match an earlier attempt already found. Deduplicates by
+    citation_key, keeping whichever copy scored higher."""
+    if "error" in retry:
+        return base if "error" not in base else retry
+    merged_by_key: dict = {}
+    if "error" not in base:
+        for m in base.get("matches", []):
+            merged_by_key[m.get("citation_key")] = m
+    for m in retry.get("matches", []):
+        key = m.get("citation_key")
+        existing = merged_by_key.get(key)
+        if existing is None or (m.get("score") or 0) > (existing.get("score") or 0):
+            merged_by_key[key] = m
+    matches = list(merged_by_key.values())
+    return {
+        "matches": matches,
+        "gap": len(matches) == 0,
+        "reasoning": retry.get("reasoning") or base.get("reasoning", ""),
+    }
 
 
 def _record_progress(session_id: str, stage: str, detail: str = ""):
@@ -103,6 +147,15 @@ Given an unseen RFP, your job is:
    proof_point's evidence list; `generate_pptx_deck` rejects any that slip through.
 6. Present the final pitch-starter summary to the user, including the deck's file path.
 
+If, in a later message (including from the chat tab), the bid manager asks you to change
+the deck — reorder slides, drop or re-emphasize a proof point, reword problem_statement/
+capabilities/stakeholders/approach/usp/enablement — call `generate_pptx_deck` again with the
+revised narrative. Only reuse evidence whose exact (source, client, statement) already passed
+`check_grounding` this session; dropping or reordering existing verified proof points is fine,
+but never add a new claim this way without first citing it via `gather_evidence` and
+`check_grounding` like any other claim. Each call adds a new version to this session's deck
+history rather than only keeping the latest.
+
 Never invent case studies, clients, experts, or results. Every factual claim about prior
 work must trace to a tool result from this session — enforced by `submit_pitch_pack`
 (citation match) and `check_grounding` (wording doesn't overstate the evidence).
@@ -129,34 +182,72 @@ def build_tools(
     @tool
     async def gather_evidence(ask: str) -> dict:
         """Dispatch all 4 specialist agents in parallel for one RFP ask (Phase 7b's
-        asyncio.gather()-based fan-out, replacing one-tool-at-a-time sequential calls).
+        asyncio.gather()-based fan-out, replacing one-tool-at-a-time sequential calls),
+        then run a deterministic validation pass (_is_weak_specialist_result) before
+        this evidence is handed back to you: any specialist that errored, reported a
+        gap, or came back below HIGH_CONFIDENCE is individually re-run (up to
+        MAX_SPECIALIST_RETRIES times), appending whatever a retry finds on top of the
+        earlier attempt rather than discarding it. This is the layer that decides
+        whether evidence is strong enough to proceed to submit_pitch_pack's
+        deterministic gate in the first place — you still see the (possibly
+        retried/merged) result either way, since an ask with no evidence anywhere is a
+        real gap, not a bug.
 
         Returns {"credentials": {...}, "proposals": {...}, "experts": {...},
         "web_intel": {...}}, each shaped {"matches": [...], "gap": bool, "reasoning":
-        str} or {"error": str} if that one specialist failed — a failed specialist
-        never blocks the other three.
+        str} or {"error": str} if that one specialist still failed after retries — a
+        failed specialist never blocks the other three.
         """
         record_audit(session_id, role, "evidence_gather_started", ask)
         _record_progress(session_id, "evidence_gather_started", ask)
 
-        cred_agent, cred_box = build_credentials_agent(registry, allowed_tiers)
-        prop_agent, prop_box = build_proposal_agent(registry, allowed_tiers)
-        res_agent, res_box = build_resume_agent(registry)
-        web_agent, web_box = build_web_intel_agent()
+        builders = {
+            "credentials": lambda: build_credentials_agent(registry, allowed_tiers),
+            "proposals": lambda: build_proposal_agent(registry, allowed_tiers),
+            "experts": lambda: build_resume_agent(registry),
+            "web_intel": lambda: build_web_intel_agent(),
+        }
 
-        boxes = {"credentials": cred_box, "proposals": prop_box, "experts": res_box, "web_intel": web_box}
+        built = {key: builder() for key, builder in builders.items()}
         outcomes = await asyncio.gather(
-            cred_agent.invoke_async(ask), prop_agent.invoke_async(ask),
-            res_agent.invoke_async(ask), web_agent.invoke_async(ask),
+            *(agent.invoke_async(ask) for agent, _ in built.values()),
             return_exceptions=True,
         )
 
         results = {}
-        for key, outcome in zip(boxes, outcomes):
+        for key, outcome in zip(built, outcomes):
+            _, box = built[key]
             if isinstance(outcome, Exception):
                 results[key] = {"error": str(outcome)}
             else:
-                results[key] = boxes[key].get("result", {"matches": [], "gap": True, "reasoning": "no structured result reported"})
+                results[key] = box.get("result", {"matches": [], "gap": True, "reasoning": "no structured result reported"})
+
+        # Validation/retry layer — run *before* this ask's evidence is handed
+        # back to the orchestrator (and from there to the deterministic
+        # verify_and_score gate): re-run only the specialists whose first
+        # attempt errored, reported a gap, or came back below HIGH_CONFIDENCE,
+        # up to MAX_SPECIALIST_RETRIES times each, appending (never discarding)
+        # whatever each retry finds on top of the earlier attempt.
+        for attempt in range(1, MAX_SPECIALIST_RETRIES + 1):
+            weak_keys = [k for k, v in results.items() if _is_weak_specialist_result(v)]
+            if not weak_keys:
+                break
+            retry_detail = f"{ask}: retry {attempt}/{MAX_SPECIALIST_RETRIES} for {', '.join(weak_keys)}"
+            record_audit(session_id, role, "evidence_validation_retry", retry_detail)
+            _record_progress(session_id, "evidence_validation_retry", retry_detail)
+
+            retry_built = {key: builders[key]() for key in weak_keys}
+            retry_outcomes = await asyncio.gather(
+                *(agent.invoke_async(ask) for agent, _ in retry_built.values()),
+                return_exceptions=True,
+            )
+            for key, outcome in zip(retry_built, retry_outcomes):
+                _, box = retry_built[key]
+                if isinstance(outcome, Exception):
+                    retry_result = {"error": str(outcome)}
+                else:
+                    retry_result = box.get("result", {"matches": [], "gap": True, "reasoning": "no structured result reported"})
+                results[key] = _merge_specialist_results(results[key], retry_result)
 
         detail = f"{ask}: " + ", ".join(
             f"{k}={'error' if 'error' in v else ('gap' if v.get('gap') else 'ok')}" for k, v in results.items()
@@ -239,6 +330,15 @@ def build_tools(
         own return values.
         Returns {"deck_path": str, "deck_s3_key": str | None} — deck_s3_key is None if
         the APEX artifacts bucket isn't configured.
+
+        Callable more than once per session: if the bid manager asks for a change
+        after a deck was already generated (e.g. via the chat tab), call this again
+        with the revised narrative/proof_points — still only reusing citation_keys and
+        exact-wording claims that already passed check_grounding this session, never
+        inventing new evidence to satisfy the request. Each call appends to this
+        session's deck history (surfaced to the UI as `deck_history`) rather than
+        silently replacing the previous version, so an edit the bid manager doesn't
+        like isn't a dead end.
         """
         record_audit(session_id, role, "deck_generation_started", f"{len(proof_points)} proof points")
         _record_progress(session_id, "deck_generation_started")
@@ -258,7 +358,28 @@ def build_tools(
         )
         record_audit(session_id, role, "deck_generated", result["local_path"])
         _record_progress(session_id, "deck_generation_completed")
-        _record_structured_result(session_id, deck_path=result["local_path"], deck_s3_key=result["s3_key"])
+
+        narrative = {
+            "problem_statement": problem_statement,
+            "capabilities": capabilities,
+            "stakeholders": stakeholders,
+            "approach": approach,
+            "usp": usp,
+            "enablement": enablement,
+            "proof_points": verified_proof_points,
+        }
+        existing = _structured_results.get(session_id, {})
+        deck_history = [*existing.get("deck_history", []), {
+            "deck_path": result["local_path"],
+            "deck_s3_key": result["s3_key"],
+            "generated_at": time.time(),
+            "narrative": narrative,
+        }]
+        _record_structured_result(
+            session_id,
+            deck_path=result["local_path"], deck_s3_key=result["s3_key"],
+            deck_narrative=narrative, deck_history=deck_history,
+        )
         return {"deck_path": result["local_path"], "deck_s3_key": result["s3_key"]}
 
     @tool

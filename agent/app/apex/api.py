@@ -73,6 +73,10 @@ class SubmitRequest(BaseModel):
     rfp_text: str
 
 
+class MessageRequest(BaseModel):
+    text: str
+
+
 class FeedbackRequest(BaseModel):
     claims: list[dict] = []
     result: Literal["won", "lost", None] = None
@@ -222,6 +226,23 @@ async def upload_pitch_pack(file: UploadFile = File(...), x_apex_api_key: str | 
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return _start_pitch_pack(rfp_text, x_apex_api_key)
+
+
+@app.post("/pitch-packs/{session_id}/messages")
+async def post_message(session_id: str, req: MessageRequest, x_apex_api_key: str | None = Header(default=None)):
+    """Send a follow-up chat message into an *existing* session — the same
+    agent instance (main.get_or_create_agent's per-session_id cache) keeps the
+    prior conversation, so this is how both the chat tab's free-form Q&A and
+    "revise the deck" prompts continue a run rather than starting a fresh one.
+    Reuses the same pending/poll contract as POST /pitch-packs: this returns
+    immediately, GET /pitch-packs/{session_id} is polled for the result.
+    """
+    session = _require_owner(session_id, x_apex_api_key)
+    _sessions[session_id] = {**session, "status": "pending"}
+    task = asyncio.create_task(_run_pitch_pack(session_id, req.text, x_apex_api_key))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return {"session_id": session_id}
 
 
 @app.get("/pitch-packs")
