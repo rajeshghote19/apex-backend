@@ -4,13 +4,20 @@ Backed by RDS Postgres (APEX_DB=postgres, default) or SQLite (APEX_DB=sqlite,
 local-dev fallback) via db.py — see db.py's module docstring for the staging
 rationale. record_audit's signature doesn't change across backends.
 
-Each event is also appended to s3://<APEX_ARTIFACTS_BUCKET>/logs/<session_id>/audit.jsonl
-when that bucket is configured, so the UI's GET /pitch-packs/{id}/logs endpoint
-has a durable copy independent of direct Postgres access (see api.py, docs/plan.md Phase 5).
+Each event is also written as its own object to
+s3://<APEX_ARTIFACTS_BUCKET>/logs/<session_id>/<timestamp>-<uuid>.json when
+that bucket is configured, as a durable backup independent of direct Postgres
+access — one immutable object per event, not one growing file, so concurrent
+events for the same session can never race on a read-modify-write and lose a
+line. Nothing in this repo currently reads this S3 copy back (api.py's
+GET /pitch-packs/{id}/logs reads read_audit_log()/Postgres only); a future
+reader should list the `logs/<session_id>/` prefix and sort by the embedded
+timestamp rather than assuming a single-object-per-session shape.
 """
 import json
 import os
 import time
+import uuid
 
 import boto3
 
@@ -31,14 +38,11 @@ def _s3_client():
 def _append_to_s3(session_id: str, event_row: dict):
     if not ARTIFACTS_BUCKET:
         return
-    key = f"logs/{session_id}/audit.jsonl"
+    # One immutable object per event (no read-modify-write of a shared file) —
+    # concurrent events for the same session can never clobber each other.
+    key = f"logs/{session_id}/{event_row['timestamp']:.6f}-{uuid.uuid4().hex[:8]}.json"
     try:
-        s3 = _s3_client()
-        try:
-            existing = s3.get_object(Bucket=ARTIFACTS_BUCKET, Key=key)["Body"].read().decode()
-        except s3.exceptions.NoSuchKey:
-            existing = ""
-        s3.put_object(Bucket=ARTIFACTS_BUCKET, Key=key, Body=(existing + json.dumps(event_row) + "\n").encode())
+        _s3_client().put_object(Bucket=ARTIFACTS_BUCKET, Key=key, Body=json.dumps(event_row).encode())
     except Exception:
         pass  # a missing/unreachable bucket should never block the agent's actual work
 

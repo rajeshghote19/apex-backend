@@ -92,8 +92,9 @@ def _retrieve(query: str, doc_type: str, top_k: int, allowed_tiers: set[str]) ->
             "score": round(r.get("score", 0.0) * 100, 1),
         })
 
-    from outcomes import compute_boost
-    results.sort(key=lambda r: -(r["score"] * compute_boost(r["source"], r["client"])))
+    from outcomes import boost_map, compute_boost
+    boosts = boost_map()  # one query for the whole batch, not one per result
+    results.sort(key=lambda r: -(r["score"] * compute_boost(r["source"], r["client"], boosts)))
     return results[:top_k]
 
 
