@@ -6,6 +6,7 @@ artifact lookups. See docs/plan.md Phase 5.
 
 Run locally: uvicorn api:app --host 127.0.0.1 --port 8080
 """
+import asyncio
 import os
 import uuid
 from typing import Literal
@@ -34,6 +35,24 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def _no_store(request, call_next):
+    # Every route here is stateful, polled, or both (session status, deck
+    # presigned URLs, audit logs) — nothing is ever safe to cache. Without
+    # this, a GET with no explicit Cache-Control from FastAPI can get cached
+    # at the edge by this workshop's CloudFront distribution (independent of
+    # the browser's own fetch `cache` option, which only controls the
+    # browser's local cache): the UI's poll of GET /pitch-packs/{id} then
+    # keeps getting served the *first* "pending" response from CloudFront's
+    # edge forever, never reaching this process again — indistinguishable
+    # from the backend hanging, confirmed by a direct localhost curl
+    # returning the real "done" state while the proxied browser request
+    # stayed stuck.
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
 ARTIFACTS_BUCKET = os.environ.get("APEX_ARTIFACTS_BUCKET")
 
 # In-memory session store for the MVP — the real result lives in Postgres
@@ -43,6 +62,10 @@ ARTIFACTS_BUCKET = os.environ.get("APEX_ARTIFACTS_BUCKET")
 # caller's API key) so GET routes can refuse to return another caller's
 # session (see _require_owner).
 _sessions: dict[str, dict] = {}
+
+# Keeps a strong reference to each in-flight run so asyncio doesn't garbage
+# collect the task early; discarded once the task finishes either way.
+_background_tasks: set[asyncio.Task] = set()
 
 
 class SubmitRequest(BaseModel):
@@ -64,6 +87,45 @@ def _require_owner(session_id: str, x_apex_api_key: str | None) -> dict:
     return session
 
 
+def _invoke_agent_sync(payload: dict, ctx) -> list[str]:
+    """Runs main.invoke()'s async generator to completion on its own event
+    loop, in a dedicated thread (see _run_pitch_pack). main.invoke ultimately
+    makes several genuinely-synchronous calls (boto3 Bedrock/S3, psycopg2
+    Postgres) that aren't themselves wrapped in asyncio.to_thread — run
+    inline on the main event loop, those block it for the agent's entire
+    run, starving every other concurrent request including the polling GET
+    this module relies on for status. A plain asyncio.create_task() does not
+    fix this (it shares the same loop/thread); only a separate thread does.
+    """
+    async def _collect():
+        text_parts = []
+        async for event in main.invoke(payload, ctx):
+            delta = event.get("event", {}).get("contentBlockDelta", {}).get("delta", {})
+            if "text" in delta:
+                text_parts.append(delta["text"])
+        return text_parts
+
+    return asyncio.run(_collect())
+
+
+async def _run_pitch_pack(session_id: str, rfp_text: str, x_apex_api_key: str | None):
+    owner = hash_key(x_apex_api_key)
+    payload = {"prompt": rfp_text, "api_key": x_apex_api_key}
+    ctx = type("Ctx", (), {"session_id": session_id})()
+
+    try:
+        text_parts = await asyncio.to_thread(_invoke_agent_sync, payload, ctx)
+    except Exception as e:
+        _sessions[session_id] = {"status": "error", "result": None, "error": str(e), "owner": owner}
+        return
+
+    result = {"summary": "".join(text_parts)}
+    structured = main.get_structured_result(session_id)
+    if structured is not None:
+        result["structured"] = structured
+    _sessions[session_id] = {"status": "done", "result": result, "owner": owner}
+
+
 @app.post("/pitch-packs")
 async def submit_pitch_pack(req: SubmitRequest, x_apex_api_key: str | None = Header(default=None)):
     # Role is never trusted from the client — it's resolved here from the
@@ -77,24 +139,18 @@ async def submit_pitch_pack(req: SubmitRequest, x_apex_api_key: str | None = Hea
     session_id = str(uuid.uuid4())
     _sessions[session_id] = {"status": "pending", "result": None, "owner": hash_key(x_apex_api_key)}
 
-    payload = {"prompt": req.rfp_text, "api_key": x_apex_api_key}
-    ctx = type("Ctx", (), {"session_id": session_id})()
+    # Runs as a detached task, not awaited here: a real run (4 specialist
+    # agents, Guardrails checks, deck rendering) regularly takes well over a
+    # minute, longer than this workshop's CloudFront proxy holds a client
+    # connection open. Awaiting it inline meant a proxied client disconnect
+    # cancelled the request task mid-run — the agent's work was silently
+    # discarded. Returning session_id immediately and polling GET
+    # /pitch-packs/{id} (already supported by apex-ui's ResultsView via
+    # status: "pending") keeps every HTTP round trip short.
+    task = asyncio.create_task(_run_pitch_pack(session_id, req.rfp_text, x_apex_api_key))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
-    text_parts = []
-    try:
-        async for event in main.invoke(payload, ctx):
-            delta = event.get("event", {}).get("contentBlockDelta", {}).get("delta", {})
-            if "text" in delta:
-                text_parts.append(delta["text"])
-    except Exception as e:
-        _sessions[session_id] = {"status": "error", "result": None, "error": str(e), "owner": hash_key(x_apex_api_key)}
-        raise HTTPException(status_code=500, detail=str(e))
-
-    result = {"summary": "".join(text_parts)}
-    structured = main.get_structured_result(session_id)
-    if structured is not None:
-        result["structured"] = structured
-    _sessions[session_id] = {"status": "done", "result": result, "owner": hash_key(x_apex_api_key)}
     return {"session_id": session_id}
 
 
