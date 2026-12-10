@@ -1,5 +1,21 @@
 # Release History
 
+## v0.3.0
+
+Closes 12 findings from a full security/reliability/performance code review, and gets `apex-ui` actually wired to and verified against the live backend end to end (not just mock fixtures).
+
+- **Auth + IDOR fix**: replaces the self-asserted RBAC `role` field with a server-side API-key allowlist (`auth.py`, `APEX_API_KEYS`); session-scoped GET routes now 404 on an ownership mismatch instead of returning any caller's session.
+- **Guardrails fail-closed**: `check_grounding` now defaults to `grounded = False` and logs an error if Bedrock Guardrails' response has no `GROUNDING` filter assessment, instead of silently reporting success.
+- **Structural grounding enforcement**: a new `GroundingRegistry` (mirroring the existing `EvidenceRegistry` pattern) makes `generate_pptx_deck` refuse any claim that was never passed to `check_grounding`, or that failed it — enforced in code, not just by system-prompt instruction.
+- **`citation_key`**: a single deterministic join key computed once in `gate.py`, removing the fragile convention where the resume specialist's matches overload `client` to mean "candidate name."
+- Fixed an N+1 full-table-scan in retrieval re-ranking, a write-race in audit-log S3 writes, a silently-swallowed exception in the Gateway web-search fallback, and removed dead code and hardcoded region/Guardrail-ID fallbacks.
+- **`apex-ui` wired to the live backend**: `api.py`'s `GET /pitch-packs/{id}` now returns the real structured `verify_and_score()`/deck output (previously discarded — only the raw streamed text summary reached the UI); `POST /pitch-packs` is now asynchronous (returns immediately, runs the agent as a background task polled via `GET .../{id}`) because a real run regularly exceeds this workshop's CloudFront proxy's connection-hold timeout; that background task runs in a dedicated thread so boto3/Postgres's blocking calls don't starve the event loop handling the UI's polling requests. Added CORS and `Cache-Control: no-store` on every response (a GET with no cache header was getting cached at the CloudFront edge, serving the first "pending" poll result forever).
+- Verified live end to end through the actual browser UI (not just direct API calls) against the real `Request-for-Proposal-1.docx` test RFP: 2 Quick Win / 4 Low Effort / 0 Gaps / 0 Dropped, every claim cited with its real source and relevance score, a working deck download link, and a real audit log.
+
+### Known limitations
+
+Same as v0.2.0's list, plus: `api.py`'s in-memory `_sessions` dict is still not durable (lost on restart), and `apex-ui`'s static demo build is served from this workshop instance rather than a real static-hosting deploy — both match the architecture `docs/plan.md` Phase 5 describes, not a gap introduced this release.
+
 ## v0.2.0
 
 Closes the remaining gaps between the Phase 1-6 build and the full target architecture, and gets the Runtime actually deployed and working end to end on AWS (not just invoked locally).
