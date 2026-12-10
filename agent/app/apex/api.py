@@ -12,13 +12,14 @@ import uuid
 from typing import Literal
 
 import boto3
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 import main
-from audit import read_audit_log
+from audit import list_sessions, read_audit_log
 from auth import InvalidApiKeyError, hash_key, resolve_role
+from extract import extract_text
 from outcomes import record_claim_feedback, record_pitch_outcome
 
 app = FastAPI(title="APEX API", version="0.1.0")
@@ -108,6 +109,55 @@ def _invoke_agent_sync(payload: dict, ctx) -> list[str]:
     return asyncio.run(_collect())
 
 
+_CLASSIFICATION_KEYS = {
+    "Quick Win": "quick_win",
+    "Low Effort": "low_effort",
+    "High Effort": "high_effort",
+}
+
+
+def _compute_coverage(asks: list[dict]) -> dict:
+    """Per-run classification breakdown — not a global capability matrix, just
+    counts over this session's asks (item 1's "capability coverage" scope)."""
+    coverage = {"quick_win": 0, "low_effort": 0, "high_effort": 0, "gap": 0, "total": len(asks)}
+    for ask in asks:
+        classification = ask.get("classification", "")
+        key = _CLASSIFICATION_KEYS.get(classification)
+        if key is None and classification.startswith("GAP"):
+            key = "gap"
+        if key:
+            coverage[key] += 1
+    return coverage
+
+
+def _add_source_urls(structured: dict) -> dict:
+    """Attach a presigned HTTPS source_url alongside (never replacing) each
+    claim's `source` s3:// URI, so citation links are actually clickable."""
+    s3 = boto3.client("s3")
+
+    def _presign(source: str | None) -> str | None:
+        if not source or not source.startswith("s3://"):
+            return None
+        without_scheme = source[len("s3://"):]
+        bucket, _, key = without_scheme.partition("/")
+        if not bucket or not key:
+            return None
+        try:
+            return s3.generate_presigned_url(
+                "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=3600
+            )
+        except Exception:
+            return None
+
+    for ask in structured.get("asks", []):
+        for claim_list in (ask.get("verified_claims", []), ask.get("dropped_uncited_claims", [])):
+            for claim in claim_list:
+                url = _presign(claim.get("source"))
+                if url:
+                    claim["source_url"] = url
+    return structured
+
+
 async def _run_pitch_pack(session_id: str, rfp_text: str, x_apex_api_key: str | None):
     owner = hash_key(x_apex_api_key)
     payload = {"prompt": rfp_text, "api_key": x_apex_api_key}
@@ -122,12 +172,13 @@ async def _run_pitch_pack(session_id: str, rfp_text: str, x_apex_api_key: str | 
     result = {"summary": "".join(text_parts)}
     structured = main.get_structured_result(session_id)
     if structured is not None:
+        structured = _add_source_urls(structured)
+        structured["coverage"] = _compute_coverage(structured.get("asks", []))
         result["structured"] = structured
     _sessions[session_id] = {"status": "done", "result": result, "owner": owner}
 
 
-@app.post("/pitch-packs")
-async def submit_pitch_pack(req: SubmitRequest, x_apex_api_key: str | None = Header(default=None)):
+def _start_pitch_pack(rfp_text: str, x_apex_api_key: str | None) -> dict:
     # Role is never trusted from the client — it's resolved here from the
     # API key (and re-resolved again, independently, inside main.invoke)
     # rather than accepted as a request field a caller could just set.
@@ -147,11 +198,31 @@ async def submit_pitch_pack(req: SubmitRequest, x_apex_api_key: str | None = Hea
     # discarded. Returning session_id immediately and polling GET
     # /pitch-packs/{id} (already supported by apex-ui's ResultsView via
     # status: "pending") keeps every HTTP round trip short.
-    task = asyncio.create_task(_run_pitch_pack(session_id, req.rfp_text, x_apex_api_key))
+    task = asyncio.create_task(_run_pitch_pack(session_id, rfp_text, x_apex_api_key))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
 
     return {"session_id": session_id}
+
+
+@app.post("/pitch-packs")
+async def submit_pitch_pack(req: SubmitRequest, x_apex_api_key: str | None = Header(default=None)):
+    return _start_pitch_pack(req.rfp_text, x_apex_api_key)
+
+
+@app.post("/pitch-packs/upload")
+async def upload_pitch_pack(file: UploadFile = File(...), x_apex_api_key: str | None = Header(default=None)):
+    data = await file.read()
+    try:
+        rfp_text = extract_text(file.filename or "", data)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _start_pitch_pack(rfp_text, x_apex_api_key)
+
+
+@app.get("/pitch-packs")
+async def get_pitch_pack_sessions():
+    return {"sessions": list_sessions()}
 
 
 @app.get("/pitch-packs/{session_id}")
