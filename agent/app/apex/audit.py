@@ -82,3 +82,19 @@ def read_audit_log(session_id: str | None = None) -> list[dict]:
         {"id": r[0], "session_id": r[1], "role": r[2], "event": r[3], "detail": r[4], "timestamp": r[5]}
         for r in rows
     ]
+
+
+def list_sessions() -> list[dict]:
+    init_schema()
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT session_id, MIN(timestamp) AS started_at, MAX(timestamp) AS last_event, "
+        "COUNT(*) AS event_count FROM audit_log GROUP BY session_id ORDER BY started_at DESC"
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return [
+        {"session_id": r[0], "started_at": r[1], "last_event": r[2], "event_count": r[3]}
+        for r in rows
+    ]
