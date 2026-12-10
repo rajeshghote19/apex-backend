@@ -18,6 +18,7 @@ from audit import record_audit
 from outcomes import record_claim_feedback as _record_claim_feedback
 from outcomes import record_pitch_outcome as _record_pitch_outcome
 from rbac import resolve_allowed_tiers
+from auth import resolve_role, InvalidApiKeyError
 
 app = BedrockAgentCoreApp()
 log = app.logger
@@ -204,6 +205,13 @@ def _make_conversation_manager():
 # to 128 sessions with LRU eviction (least-recently-used is dropped and its
 # history reset) so a single process serving many sessions cannot leak history
 # between them or grow without limit. For durable history, attach a session manager.
+#
+# `role` (and the allowed_tiers/tools resolved from it) is only honored on a
+# session's FIRST call and is intentionally immutable afterwards — a cache
+# hit ignores whatever `role` it's passed. This is by design, not an
+# oversight: RBAC is meant to be fixed for a session's lifetime, so a caller
+# whose privileges change should start a new session_id, not mutate an
+# existing one mid-conversation.
 def agent_factory():
     cache = OrderedDict()
     def get_or_create_agent(session_id, role="bid_manager"):
@@ -282,7 +290,18 @@ async def invoke(payload, context):
 
 
     session_id = getattr(context, 'session_id', 'default-session')
-    role = payload.get("role", "bid_manager") if isinstance(payload, dict) else "bid_manager"
+    api_key = payload.get("api_key") if isinstance(payload, dict) else None
+    try:
+        role = resolve_role(api_key)
+    except InvalidApiKeyError:
+        # This entrypoint can be called directly (bypassing api.py's own
+        # auth check), so it must always produce an answer rather than
+        # hard-fail on bad input — fail closed to the least-privileged role
+        # instead, same fail-safe-default philosophy as rbac.py's unknown-role
+        # handling. api.py's HTTP layer is where an invalid key gets an
+        # explicit 401 instead.
+        log.warning("invalid api_key on invoke; downgraded to least-privileged role")
+        role = resolve_role(None)
     agent = get_or_create_agent(session_id, role=role)
     record_audit(session_id, role, "invoke")
 

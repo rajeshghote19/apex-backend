@@ -11,11 +11,12 @@ import uuid
 from typing import Literal
 
 import boto3
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 import main
 from audit import read_audit_log
+from auth import InvalidApiKeyError, hash_key, resolve_role
 from outcomes import record_claim_feedback, record_pitch_outcome
 
 app = FastAPI(title="APEX API", version="0.1.0")
@@ -25,13 +26,14 @@ ARTIFACTS_BUCKET = os.environ.get("APEX_ARTIFACTS_BUCKET")
 # In-memory session store for the MVP — the real result lives in Postgres
 # (audit_log) and S3 (the deck); this dict is just "have we finished running
 # yet" bookkeeping, fine to lose on a restart since nothing authoritative is
-# only here.
+# only here. Each entry also carries "owner" (auth.hash_key of the creating
+# caller's API key) so GET routes can refuse to return another caller's
+# session (see _require_owner).
 _sessions: dict[str, dict] = {}
 
 
 class SubmitRequest(BaseModel):
     rfp_text: str
-    role: str = "bid_manager"
 
 
 class FeedbackRequest(BaseModel):
@@ -39,12 +41,30 @@ class FeedbackRequest(BaseModel):
     result: Literal["won", "lost", None] = None
 
 
-@app.post("/pitch-packs")
-async def submit_pitch_pack(req: SubmitRequest):
-    session_id = str(uuid.uuid4())
-    _sessions[session_id] = {"status": "pending", "result": None}
+def _require_owner(session_id: str, x_apex_api_key: str | None) -> dict:
+    """404 (not 403) on a mismatch — same response as a session that doesn't
+    exist at all, so a non-owner can't even confirm a given session_id is
+    valid."""
+    session = _sessions.get(session_id)
+    if session is None or session.get("owner") != hash_key(x_apex_api_key):
+        raise HTTPException(status_code=404, detail="Unknown session_id")
+    return session
 
-    payload = {"prompt": req.rfp_text, "role": req.role}
+
+@app.post("/pitch-packs")
+async def submit_pitch_pack(req: SubmitRequest, x_apex_api_key: str | None = Header(default=None)):
+    # Role is never trusted from the client — it's resolved here from the
+    # API key (and re-resolved again, independently, inside main.invoke)
+    # rather than accepted as a request field a caller could just set.
+    try:
+        resolve_role(x_apex_api_key)
+    except InvalidApiKeyError:
+        raise HTTPException(status_code=401, detail="invalid API key")
+
+    session_id = str(uuid.uuid4())
+    _sessions[session_id] = {"status": "pending", "result": None, "owner": hash_key(x_apex_api_key)}
+
+    payload = {"prompt": req.rfp_text, "api_key": x_apex_api_key}
     ctx = type("Ctx", (), {"session_id": session_id})()
 
     text_parts = []
@@ -54,23 +74,23 @@ async def submit_pitch_pack(req: SubmitRequest):
             if "text" in delta:
                 text_parts.append(delta["text"])
     except Exception as e:
-        _sessions[session_id] = {"status": "error", "result": None, "error": str(e)}
+        _sessions[session_id] = {"status": "error", "result": None, "error": str(e), "owner": hash_key(x_apex_api_key)}
         raise HTTPException(status_code=500, detail=str(e))
 
-    _sessions[session_id] = {"status": "done", "result": {"summary": "".join(text_parts)}}
+    _sessions[session_id] = {
+        "status": "done", "result": {"summary": "".join(text_parts)}, "owner": hash_key(x_apex_api_key),
+    }
     return {"session_id": session_id}
 
 
 @app.get("/pitch-packs/{session_id}")
-async def get_pitch_pack(session_id: str):
-    session = _sessions.get(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Unknown session_id")
-    return session
+async def get_pitch_pack(session_id: str, x_apex_api_key: str | None = Header(default=None)):
+    return _require_owner(session_id, x_apex_api_key)
 
 
 @app.get("/pitch-packs/{session_id}/deck")
-async def get_deck_url(session_id: str):
+async def get_deck_url(session_id: str, x_apex_api_key: str | None = Header(default=None)):
+    _require_owner(session_id, x_apex_api_key)
     if not ARTIFACTS_BUCKET:
         raise HTTPException(status_code=503, detail="APEX_ARTIFACTS_BUCKET not configured")
     s3 = boto3.client("s3")
@@ -87,7 +107,8 @@ async def get_deck_url(session_id: str):
 
 
 @app.get("/pitch-packs/{session_id}/logs")
-async def get_logs(session_id: str):
+async def get_logs(session_id: str, x_apex_api_key: str | None = Header(default=None)):
+    _require_owner(session_id, x_apex_api_key)
     return {"events": read_audit_log(session_id)}
 
 
