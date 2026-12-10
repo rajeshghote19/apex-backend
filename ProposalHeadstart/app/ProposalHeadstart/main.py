@@ -9,6 +9,9 @@ from retrieval import search_case_studies, search_proposals
 from experts_db import query_experts as _query_experts
 from web_search import web_search_client_intel as _web_search_client_intel
 from gate import EvidenceRegistry, verify_and_score
+from deck import build_deck
+from guardrails import check_grounding as _check_grounding
+from audit import record_audit
 
 app = BedrockAgentCoreApp()
 log = app.logger
@@ -31,11 +34,21 @@ Given an unseen RFP, your job is:
    (source, client) doesn't match something a tool actually returned this session is
    dropped before you see the final pack, and each ask is classified Quick Win / Low
    Effort / High Effort / GAP based on the verified evidence.
-4. Present `submit_pitch_pack`'s output as the final pitch-starter summary. For GAP asks,
-   state explicitly that no matching evidence was found rather than inventing one.
+4. For each verified claim you plan to put in the deck, call `check_grounding` with the
+   claim's wording, the evidence snippet it's based on, and the ask — this is a second,
+   independent check (Bedrock Guardrails contextual grounding) that your phrasing doesn't
+   say more than the evidence actually supports. If `grounded` is false, reword the claim
+   to match the evidence more closely, or drop it.
+5. Call `generate_pptx_deck` exactly once with the full pitch narrative (problem_statement,
+   capabilities, stakeholders, approach, usp, enablement) and `proof_points` — one entry
+   per ask, each with its classification and its verified, grounding-checked evidence as
+   {source, client, statement}. For GAP asks, pass an empty evidence list rather than
+   inventing one; say so explicitly in your final answer too.
+6. Present the final pitch-starter summary to the user, including the deck's file path.
 
 Never invent case studies, clients, experts, or results. Every factual claim about prior
-work must trace to a tool result from this session, enforced by `submit_pitch_pack`.
+work must trace to a tool result from this session — enforced by `submit_pitch_pack`
+(citation match) and `check_grounding` (wording doesn't overstate the evidence).
 """
 
 
@@ -55,7 +68,7 @@ def resolve_allowed_sectors(role: str) -> set[str] | None:
     return ROLE_ALLOWED_SECTORS.get(role, None)
 
 
-def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None) -> list:
+def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None, session_id: str, role: str) -> list:
     """Build a fresh set of tool closures for one session, bound to that session's
     evidence registry (for the verification gate) and RBAC-resolved sector scope."""
 
@@ -113,9 +126,59 @@ def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None) ->
         dropped. Each ask is then classified Quick Win / Low Effort / High Effort / GAP.
         Call this exactly once, after gathering evidence for every ask.
         """
-        return verify_and_score(asks, registry)
+        result = verify_and_score(asks, registry)
+        record_audit(session_id, role, "pitch_pack_submitted",
+                     f"gaps={result['total_gaps']} dropped_uncited={result['total_dropped']}")
+        return result
 
-    return [query_case_studies, query_proposals, query_experts, web_search_client_intel, submit_pitch_pack]
+    @tool
+    def check_grounding(claim_text: str, evidence_text: str, ask: str) -> dict:
+        """Run a Bedrock Guardrails contextual grounding check on a claim before it goes
+        in the deck. Checks whether `claim_text`'s wording is actually supported by
+        `evidence_text` (the cited snippet), independent of the citation match done by
+        submit_pitch_pack. Returns {grounded: bool, grounding_score: float, relevance_score: float}.
+        """
+        return _check_grounding(claim_text, evidence_text, ask)
+
+    @tool
+    def generate_pptx_deck(
+        problem_statement: str,
+        capabilities: list[str],
+        stakeholders: list[str],
+        approach: str,
+        usp: str,
+        enablement: str,
+        proof_points: list[dict],
+    ) -> dict:
+        """Render the final pitch deck (.pptx) matching the standard pitch outline:
+        Problem Statement -> Capabilities -> Stakeholders -> Our Approach -> USP ->
+        Enablement -> Where We've Done It (one slide per ask, from `proof_points`).
+
+        `proof_points` must be [{"ask": str, "classification": str, "evidence":
+        [{"source": str, "client": str | None, "statement": str}]}]. Any evidence item
+        whose (source, client) wasn't actually returned by a tool this session is
+        silently dropped before rendering — citations are re-checked here too, not
+        just trusted from submit_pitch_pack. Returns {"deck_path": str}.
+        """
+        verified_proof_points = []
+        for pp in proof_points:
+            verified_evidence = [
+                ev for ev in pp.get("evidence", [])
+                if registry.lookup(ev.get("source"), ev.get("client")) is not None
+            ]
+            verified_proof_points.append({**pp, "evidence": verified_evidence})
+
+        path = build_deck(
+            problem_statement, capabilities, stakeholders, approach, usp, enablement,
+            verified_proof_points,
+        )
+        record_audit(session_id, role, "deck_generated", path)
+        return {"deck_path": path}
+
+    return [
+        query_case_studies, query_proposals, query_experts, web_search_client_intel,
+        submit_pitch_pack, check_grounding, generate_pptx_deck,
+    ]
 
 
 def _make_conversation_manager():
@@ -139,7 +202,7 @@ def agent_factory():
         cache[session_id] = Agent(
             model=load_model(),
             system_prompt=DEFAULT_SYSTEM_PROMPT,
-            tools=build_tools(registry, allowed_sectors),
+            tools=build_tools(registry, allowed_sectors, session_id, role),
             conversation_manager=_make_conversation_manager(),
             hooks=[
             ],
@@ -229,6 +292,7 @@ async def invoke(payload, context):
     session_id = getattr(context, 'session_id', 'default-session')
     role = payload.get("role", "bid_manager") if isinstance(payload, dict) else "bid_manager"
     agent = get_or_create_agent(session_id, role=role)
+    record_audit(session_id, role, "invoke")
 
     prompt = _extract_prompt(payload)
 
