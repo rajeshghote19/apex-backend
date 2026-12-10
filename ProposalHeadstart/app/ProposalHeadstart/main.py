@@ -5,7 +5,10 @@ import asyncio
 from strands.agent.conversation_manager.null_conversation_manager import NullConversationManager
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 from model.load import load_model
-from retrieval import search_case_studies
+from retrieval import search_case_studies, search_proposals
+from experts_db import query_experts as _query_experts
+from web_search import web_search_client_intel as _web_search_client_intel
+from gate import EvidenceRegistry, verify_and_score
 
 app = BedrockAgentCoreApp()
 log = app.logger
@@ -13,37 +16,106 @@ log = app.logger
 DEFAULT_SYSTEM_PROMPT = """
 You are the Proposal Headstart Orchestrator for Dentsu bid managers.
 
-Given an unseen RFP, your job for this Phase 1 slice is:
+Given an unseen RFP, your job is:
 1. Extract the client's ask: goals, scope, and evaluation criteria.
-2. For each distinct ask, call `query_case_studies` with a focused search query to find
-   matching past case studies from the approved credentials library.
-3. Return a pitch-starter summary: for every claim about past work, cite the source
-   returned by the tool (its `source` filename and `client`) — never state a case study
-   or client name that didn't come from a tool result.
-4. If `query_case_studies` returns no results for an ask, say so explicitly ("no matching
-   case study found for X") instead of inventing one or staying silent about the gap.
+2. For each distinct ask, search for matching evidence:
+   - `query_case_studies` for past case studies/credentials.
+   - `query_proposals` for past proposal responses.
+   - `query_experts` for SMEs with matching skills/experience.
+   - `web_search_client_intel` for external market/industry context (only when useful
+     to strengthen positioning, not for case-study evidence itself).
+3. When you've gathered evidence for every ask, call `submit_pitch_pack` exactly once
+   with the full list of asks and the claims you want to make for each, citing the
+   `source` (and `client`, if applicable) returned by whichever tool produced that
+   evidence. `submit_pitch_pack` runs a deterministic verification gate: any claim whose
+   (source, client) doesn't match something a tool actually returned this session is
+   dropped before you see the final pack, and each ask is classified Quick Win / Low
+   Effort / High Effort / GAP based on the verified evidence.
+4. Present `submit_pitch_pack`'s output as the final pitch-starter summary. For GAP asks,
+   state explicitly that no matching evidence was found rather than inventing one.
 
-Never invent case studies, clients, or results. Every factual claim about prior work must
-trace to a `query_case_studies` result.
+Never invent case studies, clients, experts, or results. Every factual claim about prior
+work must trace to a tool result from this session, enforced by `submit_pitch_pack`.
 """
 
 
-# Define a collection of tools used by the model
-tools = []
-
 _INLINE_FUNCTION_NAMES = set()
 
+# RBAC pre-retrieval gate (architecture.md): resolves per-role sector access BEFORE any
+# retrieval call runs, not as a post-filter. The real case-study/proposal library has no
+# restricted-sector metadata today (no .metadata.json sidecars exist in S3), so every
+# known role currently resolves to full access (None = no restriction) — but the check
+# happens here, structurally, ready to restrict the moment real permission metadata exists.
+ROLE_ALLOWED_SECTORS: dict[str, set[str] | None] = {
+    "bid_manager": None,
+}
 
-@tool
-def query_case_studies(query: str, top_k: int = 5) -> list[dict]:
-    """Search the approved case-study/credentials library for evidence matching an RFP ask.
 
-    Returns a list of matches, each with `source` (document filename), `client`,
-    `title`, `sector`, `snippet`, and `score`. Returns an empty list if nothing in
-    the library clears the relevance threshold — report that as a gap, don't guess.
-    """
-    return search_case_studies(query, top_k=top_k)
-tools.append(query_case_studies)
+def resolve_allowed_sectors(role: str) -> set[str] | None:
+    return ROLE_ALLOWED_SECTORS.get(role, None)
+
+
+def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None) -> list:
+    """Build a fresh set of tool closures for one session, bound to that session's
+    evidence registry (for the verification gate) and RBAC-resolved sector scope."""
+
+    @tool
+    def query_case_studies(query: str, top_k: int = 5) -> list[dict]:
+        """Search the approved case-study/credentials library for evidence matching an RFP ask.
+
+        Returns a list of matches, each with `source` (document filename), `client`,
+        `title`, `sector`, `snippet`, and `score`. Returns an empty list if nothing in
+        the library clears the relevance threshold — report that as a gap, don't guess.
+        """
+        results = search_case_studies(query, top_k=top_k, sectors=allowed_sectors)
+        registry.record(results)
+        return results
+
+    @tool
+    def query_proposals(query: str, top_k: int = 5) -> list[dict]:
+        """Search past proposal responses for evidence matching an RFP ask.
+
+        Returns a list of matches, each with `source`, `client`, `title`, `sector`,
+        `snippet`, and `score`. Empty list means nothing cleared the relevance bar.
+        """
+        results = search_proposals(query, top_k=top_k, sectors=allowed_sectors)
+        registry.record(results)
+        return results
+
+    @tool
+    def query_experts(query: str, top_k: int = 5) -> list[dict]:
+        """Search employee resumes for SMEs matching an RFP's required skills/experience.
+
+        Returns a list of matches, each with `source`, `name`, `role`, `matched_keywords`,
+        and `skills_snippet`. Empty list means no resume matched any query keyword.
+        """
+        results = _query_experts(query, top_k=top_k)
+        registry.record(results)
+        return results
+
+    @tool
+    def web_search_client_intel(query: str, top_k: int = 5) -> list[dict]:
+        """Run a single on-demand web search for external market/industry context
+        (stats, trends) to strengthen positioning. Not a source of case-study evidence.
+
+        Returns a list of {url, title, snippet}. Empty list on no results or network error.
+        """
+        return _web_search_client_intel(query, top_k=top_k)
+
+    @tool
+    def submit_pitch_pack(asks: list[dict]) -> dict:
+        """Submit the final pitch pack for deterministic verification and scoring.
+
+        `asks` must be a list of {"ask": str, "claims": [{"source": str,
+        "client": str | None, "statement": str}]}. Every claim's (source, client) is
+        checked against everything actually returned by query_case_studies/
+        query_proposals/query_experts this session — anything that doesn't match is
+        dropped. Each ask is then classified Quick Win / Low Effort / High Effort / GAP.
+        Call this exactly once, after gathering evidence for every ask.
+        """
+        return verify_and_score(asks, registry)
+
+    return [query_case_studies, query_proposals, query_experts, web_search_client_intel, submit_pitch_pack]
 
 
 def _make_conversation_manager():
@@ -56,16 +128,18 @@ def _make_conversation_manager():
 # between them or grow without limit. For durable history, attach a session manager.
 def agent_factory():
     cache = OrderedDict()
-    def get_or_create_agent(session_id):
+    def get_or_create_agent(session_id, role="bid_manager"):
         if session_id in cache:
             cache.move_to_end(session_id)
             return cache[session_id]
         if len(cache) >= 128:
             cache.popitem(last=False)
+        registry = EvidenceRegistry()
+        allowed_sectors = resolve_allowed_sectors(role)
         cache[session_id] = Agent(
             model=load_model(),
             system_prompt=DEFAULT_SYSTEM_PROMPT,
-            tools=tools,
+            tools=build_tools(registry, allowed_sectors),
             conversation_manager=_make_conversation_manager(),
             hooks=[
             ],
@@ -153,7 +227,8 @@ async def invoke(payload, context):
 
 
     session_id = getattr(context, 'session_id', 'default-session')
-    agent = get_or_create_agent(session_id)
+    role = payload.get("role", "bid_manager") if isinstance(payload, dict) else "bid_manager"
+    agent = get_or_create_agent(session_id, role=role)
 
     prompt = _extract_prompt(payload)
 

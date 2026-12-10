@@ -1,0 +1,73 @@
+"""Deterministic Verification & Scoring Gate (architecture.md section 2).
+
+Plain Python, deliberately not an LLM call — this is what makes "never invent
+results" a structural guarantee rather than a prompting hope. The agent's
+tools (retrieval.py, experts_db.py, web_search.py) populate an evidence
+registry of everything actually returned during this session; this module
+checks every claim submitted by the Orchestrator against that registry before
+it's allowed into the final pitch pack.
+"""
+
+QUICK_WIN_THRESHOLD = 2  # verified claims with score >= HIGH_CONFIDENCE
+LOW_EFFORT_THRESHOLD = 1
+HIGH_CONFIDENCE = 0.5
+
+
+class EvidenceRegistry:
+    """Tracks every (source, client) pair actually returned by a tool this session."""
+
+    def __init__(self):
+        self._entries = {}  # (source, client) -> evidence dict
+
+    def record(self, results: list[dict]):
+        for r in results:
+            key = (r.get("source"), r.get("client") or r.get("name"))
+            self._entries[key] = r
+
+    def lookup(self, source: str, client: str | None):
+        return self._entries.get((source, client))
+
+
+def verify_and_score(asks: list[dict], registry: EvidenceRegistry) -> dict:
+    """asks: [{"ask": str, "claims": [{"source": str, "client": str|None, "statement": str}]}]
+
+    For each ask, drops any claim whose (source, client) wasn't actually returned
+    by a tool this session, flags the ask as a gap if nothing survives, and
+    computes a Quick Win / Low Effort / High Effort classification from the
+    surviving evidence's tool-reported relevance score.
+    """
+    verified_asks = []
+    for item in asks:
+        ask = item["ask"]
+        verified_claims = []
+        dropped = []
+        for claim in item.get("claims", []):
+            evidence = registry.lookup(claim.get("source"), claim.get("client"))
+            if evidence is None:
+                dropped.append(claim)
+                continue
+            verified_claims.append({**claim, "score": evidence.get("score")})
+
+        if not verified_claims:
+            classification = "GAP — no verified evidence; route to future-scope/market-research"
+        else:
+            strong = [c for c in verified_claims if (c.get("score") or 0) >= HIGH_CONFIDENCE]
+            if len(strong) >= QUICK_WIN_THRESHOLD:
+                classification = "Quick Win"
+            elif len(verified_claims) >= LOW_EFFORT_THRESHOLD:
+                classification = "Low Effort"
+            else:
+                classification = "High Effort"
+
+        verified_asks.append({
+            "ask": ask,
+            "verified_claims": verified_claims,
+            "dropped_uncited_claims": dropped,
+            "classification": classification,
+        })
+
+    return {
+        "asks": verified_asks,
+        "total_gaps": sum(1 for a in verified_asks if a["classification"].startswith("GAP")),
+        "total_dropped": sum(len(a["dropped_uncited_claims"]) for a in verified_asks),
+    }

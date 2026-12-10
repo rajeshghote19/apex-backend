@@ -1,9 +1,10 @@
-"""Credentials & Case Study retrieval: Titan V2 embeddings + in-process cosine search.
+"""Semantic retrieval over the case-study and proposal libraries: Titan V2 embeddings
++ in-process cosine search.
 
 Stand-in for the full Bedrock Knowledge Base (architecture.md's `query_bedrock_kb`)
-for the Phase 1 MVP — same embedding model (Titan V2), same real S3 source data,
-but skipping OpenSearch Serverless infra so the loop can be proven end to end fast.
-Swap for a real KB in Phase 2+ without changing the tool's call signature.
+for Phase 1/2 — same embedding model (Titan V2), same real S3 source data, but
+skipping OpenSearch Serverless infra so the loop can be proven end to end fast.
+Swap `KnowledgeCorpus` for a real KB client later without changing tool signatures.
 """
 import json
 import os
@@ -14,11 +15,8 @@ from docx import Document
 
 EMBED_MODEL_ID = "amazon.titan-embed-text-v2:0"
 DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data")
-CASE_STUDY_DIR = os.path.join(DATA_DIR, "case-studies")
-INDEX_PATH = os.path.join(DATA_DIR, "index", "case-study-index.json")
 
 _bedrock_runtime = None
-_index_cache = None
 
 
 def _client():
@@ -34,8 +32,9 @@ def embed_text(text: str) -> list[float]:
     return json.loads(resp["body"].read())["embedding"]
 
 
-def extract_case_studies(docx_path: str) -> list[dict]:
-    """One chunk per case study, using the doc's own Client/Case study/Function table as ground truth."""
+def extract_chunks(docx_path: str) -> list[dict]:
+    """One chunk per case study/proposal entry, using the doc's own Client/Case
+    study/Function table as ground truth (both libraries share this format)."""
     doc = Document(docx_path)
     source = os.path.basename(docx_path)
 
@@ -66,76 +65,105 @@ def extract_case_studies(docx_path: str) -> list[dict]:
     return chunks
 
 
-def build_index(case_study_dir: str = CASE_STUDY_DIR, index_path: str = INDEX_PATH) -> int:
-    """Extract every case study chunk, embed it, and write the index to disk. Returns chunk count."""
-    chunks = []
-    for name in sorted(os.listdir(case_study_dir)):
-        if not name.endswith(".docx"):
-            continue
-        chunks.extend(extract_case_studies(os.path.join(case_study_dir, name)))
+class KnowledgeCorpus:
+    """A named, embedded, searchable library of docx chunks (case studies or proposals)."""
 
-    vectors = [embed_text(c["text"]) for c in chunks]
+    def __init__(self, name: str, docx_dir: str):
+        self.name = name
+        self.docx_dir = docx_dir
+        self.index_path = os.path.join(DATA_DIR, "index", f"{name}-index.json")
+        self._cache = None
 
-    os.makedirs(os.path.dirname(index_path), exist_ok=True)
-    with open(index_path, "w") as f:
-        json.dump({"chunks": chunks, "vectors": vectors}, f)
-    return len(chunks)
+    def build(self) -> int:
+        chunks = []
+        for fname in sorted(os.listdir(self.docx_dir)):
+            if not fname.endswith(".docx"):
+                continue
+            chunks.extend(extract_chunks(os.path.join(self.docx_dir, fname)))
+
+        vectors = [embed_text(c["text"]) for c in chunks]
+
+        os.makedirs(os.path.dirname(self.index_path), exist_ok=True)
+        with open(self.index_path, "w") as f:
+            json.dump({"chunks": chunks, "vectors": vectors}, f)
+        return len(chunks)
+
+    def _load(self) -> dict:
+        if self._cache is None:
+            if not os.path.exists(self.index_path):
+                raise FileNotFoundError(
+                    f"No '{self.name}' index at {self.index_path}. "
+                    f"Run `python retrieval.py build {self.name}` first."
+                )
+            with open(self.index_path) as f:
+                raw = json.load(f)
+            self._cache = {
+                "chunks": raw["chunks"],
+                "matrix": np.array(raw["vectors"], dtype=np.float32),
+            }
+        return self._cache
+
+    def search(self, query: str, top_k: int = 5, min_score: float = 0.35, sectors: set[str] | None = None) -> list[dict]:
+        """Return up to top_k chunks whose cosine similarity to `query` clears min_score.
+
+        Returns [] (never invented matches) when nothing clears the bar — callers
+        must report that explicitly rather than treating an empty list as "no
+        results shown". `sectors`, if given, restricts results to that allowed
+        set (the RBAC pre-retrieval filter) before scoring is even returned.
+        """
+        index = self._load()
+        query_vec = np.array(embed_text(query), dtype=np.float32)
+        query_vec = query_vec / (np.linalg.norm(query_vec) or 1.0)
+
+        matrix = index["matrix"]
+        norms = np.linalg.norm(matrix, axis=1)
+        norms[norms == 0] = 1.0
+        scores = (matrix @ query_vec) / norms
+
+        candidates = np.argsort(-scores)
+        results = []
+        for i in candidates:
+            chunk = index["chunks"][i]
+            if sectors is not None and chunk["sector"] not in sectors:
+                continue
+            score = float(scores[i])
+            if score < min_score:
+                continue
+            results.append({
+                "source": chunk["source"],
+                "client": chunk["client"],
+                "title": chunk["title"],
+                "sector": chunk["sector"],
+                "snippet": chunk["text"][:500],
+                "score": round(score, 4),
+            })
+            if len(results) >= top_k:
+                break
+        return results
 
 
-def _load_index() -> dict:
-    global _index_cache
-    if _index_cache is None:
-        if not os.path.exists(INDEX_PATH):
-            raise FileNotFoundError(
-                f"No case-study index at {INDEX_PATH}. Run `python retrieval.py build` first."
-            )
-        with open(INDEX_PATH) as f:
-            raw = json.load(f)
-        _index_cache = {
-            "chunks": raw["chunks"],
-            "matrix": np.array(raw["vectors"], dtype=np.float32),
-        }
-    return _index_cache
+case_study_corpus = KnowledgeCorpus("case-study", os.path.join(DATA_DIR, "case-studies"))
+proposal_corpus = KnowledgeCorpus("proposal", os.path.join(DATA_DIR, "proposals"))
 
 
-def search_case_studies(query: str, top_k: int = 5, min_score: float = 0.35) -> list[dict]:
-    """Return up to top_k case-study chunks whose cosine similarity to `query` clears min_score.
+def search_case_studies(query: str, top_k: int = 5, sectors: set[str] | None = None) -> list[dict]:
+    return case_study_corpus.search(query, top_k=top_k, sectors=sectors)
 
-    Returns [] (never invented matches) when nothing clears the bar — callers must
-    report that explicitly rather than treating an empty list as "no results shown".
-    """
-    index = _load_index()
-    query_vec = np.array(embed_text(query), dtype=np.float32)
-    query_vec = query_vec / (np.linalg.norm(query_vec) or 1.0)
 
-    matrix = index["matrix"]
-    norms = np.linalg.norm(matrix, axis=1)
-    norms[norms == 0] = 1.0
-    scores = (matrix @ query_vec) / norms
-
-    ranked = np.argsort(-scores)[:top_k]
-    results = []
-    for i in ranked:
-        score = float(scores[i])
-        if score < min_score:
-            continue
-        chunk = index["chunks"][i]
-        results.append({
-            "source": chunk["source"],
-            "client": chunk["client"],
-            "title": chunk["title"],
-            "sector": chunk["sector"],
-            "snippet": chunk["text"][:500],
-            "score": round(score, 4),
-        })
-    return results
+def search_proposals(query: str, top_k: int = 5, sectors: set[str] | None = None) -> list[dict]:
+    return proposal_corpus.search(query, top_k=top_k, sectors=sectors)
 
 
 if __name__ == "__main__":
     import sys
 
+    target = sys.argv[2] if len(sys.argv) > 2 else None
     if len(sys.argv) > 1 and sys.argv[1] == "build":
-        n = build_index()
-        print(f"Indexed {n} case-study chunks -> {INDEX_PATH}")
+        corpora = {"case-study": case_study_corpus, "proposal": proposal_corpus}
+        for name, corpus in corpora.items():
+            if target and target != name:
+                continue
+            n = corpus.build()
+            print(f"Indexed {n} '{name}' chunks -> {corpus.index_path}")
     else:
-        print("Usage: python retrieval.py build")
+        print("Usage: python retrieval.py build [case-study|proposal]")
