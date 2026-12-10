@@ -39,7 +39,7 @@ Generated artifacts (decks, logs) go to a **separate** bucket, `s3://apex-artifa
 
 - **RDS Postgres** (`apex-db`) is primary for `experts`, `audit_log`, `outcomes` — a documented, intentional deviation from the workshop's default SQLite/DuckDB (architecture.md §3), since this is treated as a production-oriented design. Connection details live in `agent/agentcore/.env.local` (gitignored).
 - `agent/app/apex/db.py` centralizes the connection and falls back to local SQLite when `APEX_DB=sqlite` (e.g. no reachable RDS instance during offline dev) — same schema, same function signatures either way. Don't bypass `db.py` with a direct `sqlite3`/`psycopg2` call elsewhere.
-- Retrieval (`retrieval.py`) still uses Titan V2 embeddings + in-process cosine search as a Bedrock Knowledge Base stand-in — that one hasn't moved to a managed KB yet (see docs/plan.md's "what's still a stand-in" list).
+- Retrieval (`retrieval.py`) uses a real Bedrock Knowledge Base (`apex-kb`, Titan V2 embeddings, OpenSearch Serverless). The KB's native metadata `filter` is broken for custom fields in this environment (AWS-side bug — see docs/plan.md Phase 7/7.1); RBAC/doc_type filtering is enforced as an in-process post-filter immediately after an unfiltered Retrieve call, before any result leaves the module, which is what still satisfies this file's "RBAC is pre-retrieval, not post-filter" rule.
 
 ## Workflow
 

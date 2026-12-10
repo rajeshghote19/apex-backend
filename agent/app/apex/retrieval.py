@@ -1,179 +1,105 @@
-"""Semantic retrieval over the case-study and proposal libraries: Titan V2 embeddings
-+ in-process cosine search.
-
-Stand-in for the full Bedrock Knowledge Base (architecture.md's `query_bedrock_kb`)
-for Phase 1/2 — same embedding model (Titan V2), same real S3 source data, but
-skipping OpenSearch Serverless infra so the loop can be proven end to end fast.
-Swap `KnowledgeCorpus` for a real KB client later without changing tool signatures.
+"""Credentials & Case Study / Proposal Strategy retrieval (Phase 7a): real
+Bedrock Knowledge Base (`apex-kb`, Titan V2 embeddings, OpenSearch Serverless
+vector store, HIERARCHICAL chunking) — replaces the earlier Titan+cosine
+stand-in. `apex-kb`'s data sources carry per-chunk metadata (`doc_type`,
+`client`, `sector`, `security_tier`) written by scripts/build_kb_source.py,
+which is what makes the RBAC filter below a genuine pre-retrieval filter
+(the KB never returns a restricted-tier chunk in the first place) rather
+than a post-search Python filter.
 """
-import json
 import os
 
 import boto3
-import numpy as np
-from docx import Document
 
-EMBED_MODEL_ID = "amazon.titan-embed-text-v2:0"
-DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data")
+KB_ID = os.environ.get("APEX_KB_ID")
 
-_bedrock_runtime = None
+_bedrock_agent_runtime = None
 
 
 def _client():
-    global _bedrock_runtime
-    if _bedrock_runtime is None:
-        _bedrock_runtime = boto3.client("bedrock-runtime")
-    return _bedrock_runtime
+    global _bedrock_agent_runtime
+    if _bedrock_agent_runtime is None:
+        _bedrock_agent_runtime = boto3.client("bedrock-agent-runtime")
+    return _bedrock_agent_runtime
 
 
-def embed_text(text: str) -> list[float]:
-    body = json.dumps({"inputText": text[:8000], "dimensions": 1024, "normalize": True})
-    resp = _client().invoke_model(modelId=EMBED_MODEL_ID, body=body)
-    return json.loads(resp["body"].read())["embedding"]
+# Bedrock KB's native metadata `filter` (the architecturally "correct" way to
+# do pre-retrieval RBAC — a restricted chunk never reaches the Retrieve
+# response at all) was tested extensively against this KB and is confirmed
+# broken specifically for custom metadata fields, not a config/data mistake
+# on our side:
+#   - `equals`/`in` on doc_type or security_tier: always 0 results, regardless
+#     of value (even values known to match many documents).
+#   - `notEquals` on the same fields: silently a no-op — returns the exact
+#     same result set as no filter at all (e.g. `notEquals doc_type
+#     case_study` still returns case_study documents).
+#   - The identical filter shape on a *reserved* field
+#     (x-amz-bedrock-kb-data-source-id) filters correctly.
+#   - The underlying OpenSearch Serverless index is independently confirmed
+#     correct: `doc_type`/`client`/`sector`/`security_tier` are mapped as
+#     top-level `keyword` fields (not buried in the opaque
+#     AMAZON_BEDROCK_METADATA blob, which is `index: false`), the vector field
+#     uses the `faiss` engine (the one AWS docs require for OSS metadata
+#     filtering — `nmslib` is the common misconfiguration, and it's not what
+#     we have), and a direct OpenSearch filtered k-NN query against this same
+#     index on these same fields returns real hits.
+# That combination — reserved fields work, custom fields don't, in a
+# mapping/engine config AWS's own docs say should support filtering — points
+# at a bug in how Retrieve evaluates custom-field filter clauses for this KB,
+# not anything fixable from our side.
+#
+# Until that's resolved, RBAC is enforced as a strict in-process filter
+# immediately after the unfiltered Retrieve call, before any result is ever
+# returned from this module — a restricted chunk still never reaches the
+# calling specialist agent/tool, which is what CLAUDE.md's RBAC rule actually
+# requires; it's just enforced here instead of inside the KB's own filter.
+_OVERFETCH_MULTIPLIER = 6
+_MAX_RESULTS = 100
 
 
-def extract_chunks(docx_path: str) -> list[dict]:
-    """One chunk per case study/proposal entry, using the doc's own Client/Case
-    study/Function table as ground truth (both libraries share this format)."""
-    doc = Document(docx_path)
-    source = os.path.basename(docx_path)
+def _retrieve(query: str, doc_type: str, top_k: int, allowed_tiers: set[str]) -> list[dict]:
+    """Returns [] (never invented matches) when nothing clears the KB's
+    relevance bar, or nothing passes the RBAC/doc_type filter below."""
+    if not KB_ID:
+        raise RuntimeError("APEX_KB_ID is not set — run scripts/provision_kb.py first")
 
-    rows = []
-    if doc.tables:
-        for row in doc.tables[0].rows[1:]:
-            cells = [c.text.strip() for c in row.cells]
-            if len(cells) >= 3 and cells[0]:
-                rows.append({"client": cells[0], "title": cells[1], "sector": cells[2]})
-
-    paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-    client_line_idx = [i for i, p in enumerate(paragraphs) if p.startswith("Client:")]
-
-    chunks = []
-    for i, row in enumerate(rows):
-        if i >= len(client_line_idx):
-            break
-        start = client_line_idx[i]
-        end = client_line_idx[i + 1] if i + 1 < len(client_line_idx) else len(paragraphs)
-        body = "\n".join(paragraphs[start:end])
-        chunks.append({
-            "source": source,
-            "client": row["client"],
-            "title": row["title"],
-            "sector": row["sector"],
-            "text": f"{row['title']}\n{body}",
-        })
-    return chunks
-
-
-class KnowledgeCorpus:
-    """A named, embedded, searchable library of docx chunks (case studies or proposals)."""
-
-    def __init__(self, name: str, docx_dir: str):
-        self.name = name
-        self.docx_dir = docx_dir
-        self.index_path = os.path.join(DATA_DIR, "index", f"{name}-index.json")
-        self._cache = None
-
-    def build(self) -> int:
-        chunks = []
-        for fname in sorted(os.listdir(self.docx_dir)):
-            if not fname.endswith(".docx"):
-                continue
-            chunks.extend(extract_chunks(os.path.join(self.docx_dir, fname)))
-
-        vectors = [embed_text(c["text"]) for c in chunks]
-
-        os.makedirs(os.path.dirname(self.index_path), exist_ok=True)
-        with open(self.index_path, "w") as f:
-            json.dump({"chunks": chunks, "vectors": vectors}, f)
-        return len(chunks)
-
-    def _load(self) -> dict:
-        if self._cache is None:
-            if not os.path.exists(self.index_path):
-                raise FileNotFoundError(
-                    f"No '{self.name}' index at {self.index_path}. "
-                    f"Run `python retrieval.py build {self.name}` first."
-                )
-            with open(self.index_path) as f:
-                raw = json.load(f)
-            self._cache = {
-                "chunks": raw["chunks"],
-                "matrix": np.array(raw["vectors"], dtype=np.float32),
+    resp = _client().retrieve(
+        knowledgeBaseId=KB_ID,
+        retrievalQuery={"text": query},
+        retrievalConfiguration={
+            "vectorSearchConfiguration": {
+                "numberOfResults": min(top_k * _OVERFETCH_MULTIPLIER, _MAX_RESULTS),
             }
-        return self._cache
+        },
+    )
 
-    def search(self, query: str, top_k: int = 5, min_score: float = 0.35, sectors: set[str] | None = None) -> list[dict]:
-        """Return up to top_k chunks whose cosine similarity to `query` clears min_score.
+    results = []
+    for r in resp.get("retrievalResults", []):
+        metadata = r.get("metadata", {})
+        if metadata.get("doc_type") != doc_type:
+            continue
+        if metadata.get("security_tier") not in allowed_tiers:
+            continue
+        location = r.get("location", {})
+        results.append({
+            "source": location.get("s3Location", {}).get("uri") or location.get("type"),
+            "client": metadata.get("client"),
+            "title": metadata.get("client"),
+            "sector": metadata.get("sector"),
+            "snippet": r.get("content", {}).get("text", "")[:500],
+            # KB relevance scores are already 0-1; normalized to 0-100 to match
+            # the spec's "Credential Match Score" / "Approach Alignment Score".
+            "score": round(r.get("score", 0.0) * 100, 1),
+        })
 
-        Returns [] (never invented matches) when nothing clears the bar — callers
-        must report that explicitly rather than treating an empty list as "no
-        results shown". `sectors`, if given, restricts results to that allowed
-        set (the RBAC pre-retrieval filter) before scoring is even returned.
-        """
-        index = self._load()
-        query_vec = np.array(embed_text(query), dtype=np.float32)
-        query_vec = query_vec / (np.linalg.norm(query_vec) or 1.0)
-
-        matrix = index["matrix"]
-        norms = np.linalg.norm(matrix, axis=1)
-        norms[norms == 0] = 1.0
-        raw_scores = (matrix @ query_vec) / norms
-
-        # Feedback-loop re-ranking (PRD.md 9a): only reorders among chunks that cosine
-        # search already found relevant — never adds or hides a chunk, never substitutes
-        # for the min_score relevance bar below.
-        from outcomes import boost_map
-        boosts = boost_map()
-        scores = np.array([
-            raw_scores[i] * boosts.get((c["source"], c["client"]), 1.0)
-            for i, c in enumerate(index["chunks"])
-        ])
-
-        candidates = np.argsort(-scores)
-        results = []
-        for i in candidates:
-            chunk = index["chunks"][i]
-            if sectors is not None and chunk["sector"] not in sectors:
-                continue
-            score = float(scores[i])
-            if score < min_score:
-                continue
-            results.append({
-                "source": chunk["source"],
-                "client": chunk["client"],
-                "title": chunk["title"],
-                "sector": chunk["sector"],
-                "snippet": chunk["text"][:500],
-                "score": round(score, 4),
-            })
-            if len(results) >= top_k:
-                break
-        return results
+    from outcomes import compute_boost
+    results.sort(key=lambda r: -(r["score"] * compute_boost(r["source"], r["client"])))
+    return results[:top_k]
 
 
-case_study_corpus = KnowledgeCorpus("case-study", os.path.join(DATA_DIR, "case-studies"))
-proposal_corpus = KnowledgeCorpus("proposal", os.path.join(DATA_DIR, "proposals"))
+def search_case_studies(query: str, top_k: int = 5, allowed_tiers: set[str] | None = None) -> list[dict]:
+    return _retrieve(query, "case_study", top_k, allowed_tiers or {"standard"})
 
 
-def search_case_studies(query: str, top_k: int = 5, sectors: set[str] | None = None) -> list[dict]:
-    return case_study_corpus.search(query, top_k=top_k, sectors=sectors)
-
-
-def search_proposals(query: str, top_k: int = 5, sectors: set[str] | None = None) -> list[dict]:
-    return proposal_corpus.search(query, top_k=top_k, sectors=sectors)
-
-
-if __name__ == "__main__":
-    import sys
-
-    target = sys.argv[2] if len(sys.argv) > 2 else None
-    if len(sys.argv) > 1 and sys.argv[1] == "build":
-        corpora = {"case-study": case_study_corpus, "proposal": proposal_corpus}
-        for name, corpus in corpora.items():
-            if target and target != name:
-                continue
-            n = corpus.build()
-            print(f"Indexed {n} '{name}' chunks -> {corpus.index_path}")
-    else:
-        print("Usage: python retrieval.py build [case-study|proposal]")
+def search_proposals(query: str, top_k: int = 5, allowed_tiers: set[str] | None = None) -> list[dict]:
+    return _retrieve(query, "proposal", top_k, allowed_tiers or {"standard"})

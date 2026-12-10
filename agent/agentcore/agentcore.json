@@ -14,8 +14,27 @@
       "entrypoint": "main.py",
       "codeLocation": "app/apex/",
       "runtimeVersion": "PYTHON_3_14",
-      "networkMode": "PUBLIC",
-      "protocol": "HTTP"
+      "networkMode": "VPC",
+      "networkConfig": {
+        "vpcId": "vpc-254a4c5d",
+        "subnets": ["subnet-8c197bd1", "subnet-0d863b47", "subnet-d80b9ba0"],
+        "securityGroups": ["sg-0c263c62ddb6403d0"]
+      },
+      "protocol": "HTTP",
+      "envVars": [
+        {"name": "APEX_DB_HOST", "value": "apex-db.c3su0my885do.us-west-2.rds.amazonaws.com"},
+        {"name": "APEX_DB_PORT", "value": "5432"},
+        {"name": "APEX_DB_NAME", "value": "apex"},
+        {"name": "APEX_DB_USER", "value": "apexadmin"},
+        {"name": "APEX_DB_PASSWORD_SECRET_ARN", "value": "arn:aws:secretsmanager:us-west-2:751867116789:secret:apex-db-password-dQbngH"},
+        {"name": "APEX_ARTIFACTS_BUCKET", "value": "apex-artifacts-751867116789"},
+        {"name": "APEX_GUARDRAIL_ID", "value": "elpkrk2tng99"},
+        {"name": "APEX_GUARDRAIL_VERSION", "value": "DRAFT"},
+        {"name": "APEX_KB_ID", "value": "IPMZYKXLKE"}
+      ],
+      "additionalPolicies": [
+        "arn:aws:iam::751867116789:policy/apex-runtime-extra-permissions"
+      ]
     }
   ],
   "memories": [],
@@ -23,7 +42,31 @@
   "credentials": [],
   "evaluators": [],
   "onlineEvalConfigs": [],
-  "agentCoreGateways": [],
+  "agentCoreGateways": [
+    {
+      "name": "apex-web-gateway",
+      "protocolType": "MCP",
+      "description": "APEX external web search gateway (Phase 7e)",
+      "targets": [
+        {
+          "name": "web-search",
+          "targetType": "connector",
+          "connectorId": "web-search",
+          "configurations": [
+            {
+              "name": "WebSearch",
+              "description": "",
+              "parameterValues": {},
+              "parameterOverrides": []
+            }
+          ]
+        }
+      ],
+      "authorizerType": "AWS_IAM",
+      "enableSemanticSearch": true,
+      "exceptionLevel": "NONE"
+    }
+  ],
   "policyEngines": [],
   "configBundles": [],
   "abTests": [],

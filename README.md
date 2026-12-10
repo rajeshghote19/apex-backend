@@ -14,6 +14,7 @@ apex-backend/
 ├── agent/
 │   ├── agentcore/     AgentCore CLI project (runtime name "APEX") + CDK infra
 │   ├── app/apex/      the agent itself: main.py, retrieval.py, db.py, deck.py, api.py, ...
+│   │   └── agents/    the 4 specialist agents, one subpackage each (builder + prompt.md)
 │   └── data/          real source .docx library synced from S3 (gitignored)
 ├── scripts/           one-off ops scripts (e.g. load_experts.py)
 └── CLAUDE.md          agent-facing project instructions
@@ -43,8 +44,9 @@ Required env vars (set in `agent/agentcore/.env.local`, or export directly):
 |---|---|
 | `APEX_GUARDRAIL_ID`, `APEX_GUARDRAIL_VERSION` | Bedrock Guardrails contextual grounding check |
 | `APEX_DB` | `postgres` (default) or `sqlite` for local-only dev without RDS reachable |
-| `APEX_DB_HOST`, `APEX_DB_PORT`, `APEX_DB_NAME`, `APEX_DB_USER`, `APEX_DB_PASSWORD` | RDS Postgres connection (ignored if `APEX_DB=sqlite`) |
+| `APEX_DB_HOST`, `APEX_DB_PORT`, `APEX_DB_NAME`, `APEX_DB_USER`, `APEX_DB_PASSWORD` | RDS Postgres connection (ignored if `APEX_DB=sqlite`); the deployed Runtime instead resolves the password from `APEX_DB_PASSWORD_SECRET_ARN` (Secrets Manager) |
 | `APEX_ARTIFACTS_BUCKET` | S3 bucket for generated decks/logs; omit to skip S3 upload (local-only) |
+| `APEX_KB_ID` | Bedrock Knowledge Base ID (`scripts/provision_kb.py` prints it) |
 
 Load the real source data (needed before the agent can find anything):
 
@@ -55,12 +57,12 @@ aws s3 sync "s3://rfp-db-nxt/Resumes/" agent/data/resumes/
 aws s3 sync "s3://rfp-db-nxt/Testing RFPs/" agent/data/test-rfps/
 ```
 
-Build the retrieval indexes and load the experts table:
+Provision the Bedrock Knowledge Base (one-time; prints `APEX_KB_ID` etc. for `.env.local`), then ingest the source library and load the experts table:
 
 ```bash
+uv run python scripts/provision_kb.py
+uv run python scripts/build_kb_source.py
 cd agent/app/apex
-uv run python retrieval.py build case-study
-uv run python retrieval.py build proposal
 uv run python ../../../scripts/load_experts.py
 ```
 
@@ -104,7 +106,7 @@ The expected shape of a correct run: the agent extracts several distinct asks, c
 
 ## Known stand-ins (not yet production-grade)
 
-See [docs/plan.md](docs/plan.md)'s "What's still a stand-in" section — in short: retrieval is Titan V2 embeddings + in-process cosine search rather than a managed Bedrock Knowledge Base, web search scrapes DuckDuckGo directly rather than a paid search API with an SLA, deck generation runs `python-pptx` in-process rather than via AgentCore Code Interpreter, and the API keeps session state in memory rather than a durable queue — fine for a demo, not for concurrent production traffic.
+See [docs/plan.md](docs/plan.md)'s "What's still a stand-in" section — in short: Bedrock Knowledge Base's native metadata `filter` doesn't work in this environment, so RBAC/doc_type filtering happens as an in-process post-filter instead of inside the KB query itself (functionally equivalent, not the literal mechanism); deck generation runs `python-pptx` in-process rather than via AgentCore Code Interpreter; the API keeps session state in memory rather than a durable queue; `apex-ui` has no working frontend yet — fine for a demo, not for concurrent production traffic.
 
 ## Release history
 

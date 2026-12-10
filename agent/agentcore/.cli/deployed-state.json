@@ -1,3 +1,31 @@
 {
-  "targets": {}
+  "targets": {
+    "default": {
+      "resources": {
+        "runtimes": {
+          "APEX": {
+            "runtimeId": "APEX_APEX-45uRJk8zgu",
+            "runtimeArn": "arn:aws:bedrock-agentcore:us-west-2:751867116789:runtime/APEX_APEX-45uRJk8zgu",
+            "roleArn": "arn:aws:iam::751867116789:role/AgentCore-APEX-default-ApplicationAgentAPEXRuntimeE-KgBWhx1lmuqH"
+          }
+        },
+        "mcp": {
+          "gateways": {
+            "apex-web-gateway": {
+              "gatewayId": "apex-apex-web-gateway-xuc6k94tgo",
+              "gatewayArn": "arn:aws:bedrock-agentcore:us-west-2:751867116789:gateway/apex-apex-web-gateway-xuc6k94tgo",
+              "gatewayUrl": "https://apex-apex-web-gateway-xuc6k94tgo.gateway.bedrock-agentcore.us-west-2.amazonaws.com/mcp",
+              "targets": {
+                "web-search": {
+                  "targetId": "FHZKUAEUY5"
+                }
+              }
+            }
+          }
+        },
+        "stackName": "AgentCore-APEX-default",
+        "deployHash": "53390489a49f90aa"
+      }
+    }
+  }
 }

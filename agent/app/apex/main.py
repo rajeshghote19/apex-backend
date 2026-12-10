@@ -5,15 +5,19 @@ import asyncio
 from strands.agent.conversation_manager.null_conversation_manager import NullConversationManager
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 from model.load import load_model
-from retrieval import search_case_studies, search_proposals
-from db import query_experts as _query_experts
-from web_search import web_search_client_intel as _web_search_client_intel
+from agents import (
+    build_credentials_agent,
+    build_proposal_agent,
+    build_resume_agent,
+    build_web_intel_agent,
+)
 from gate import EvidenceRegistry, verify_and_score
 from deck import build_deck
 from guardrails import check_grounding as _check_grounding
 from audit import record_audit
 from outcomes import record_claim_feedback as _record_claim_feedback
 from outcomes import record_pitch_outcome as _record_pitch_outcome
+from rbac import resolve_allowed_tiers
 
 app = BedrockAgentCoreApp()
 log = app.logger
@@ -23,17 +27,18 @@ You are APEX (Agentic Pitch & Evidence eXtractor), the Orchestrator for Dentsu b
 
 Given an unseen RFP, your job is:
 1. Extract the client's ask: goals, scope, and evaluation criteria.
-2. For each distinct ask, search for matching evidence:
-   - `query_case_studies` for past case studies/credentials.
-   - `query_proposals` for past proposal responses.
-   - `query_experts` for SMEs with matching skills/experience.
-   - `web_search_client_intel` for external market/industry context (only when useful
-     to strengthen positioning, not for case-study evidence itself).
+2. For each distinct ask, call `gather_evidence` exactly once. It dispatches all four
+   specialist agents (Credentials & Case Study, Proposal Strategy, Resume & SME Matching,
+   Client & Market Web Intelligence) in parallel and returns each one's structured
+   findings — matches with `source`, `client`, `score`, and `reasoning`, or `gap: true`
+   if that specialist found nothing. A specialist can fail independently (e.g. a
+   transient tool error) without blocking the other three; treat a failed specialist as
+   a gap for that evidence type, not a hard error for the whole ask.
 3. When you've gathered evidence for every ask, call `submit_pitch_pack` exactly once
    with the full list of asks and the claims you want to make for each, citing the
-   `source` (and `client`, if applicable) returned by whichever tool produced that
-   evidence. `submit_pitch_pack` runs a deterministic verification gate: any claim whose
-   (source, client) doesn't match something a tool actually returned this session is
+   `source` (and `client`, if applicable) a specialist actually reported via
+   `gather_evidence`. `submit_pitch_pack` runs a deterministic verification gate: any
+   claim whose (source, client) doesn't match something actually returned this session is
    dropped before you see the final pack, and each ask is classified Quick Win / Low
    Effort / High Effort / GAP based on the verified evidence.
 4. For each verified claim you plan to put in the deck, call `check_grounding` with the
@@ -45,7 +50,10 @@ Given an unseen RFP, your job is:
    capabilities, stakeholders, approach, usp, enablement) and `proof_points` — one entry
    per ask, each with its classification and its verified, grounding-checked evidence as
    {source, client, statement}. For GAP asks, pass an empty evidence list rather than
-   inventing one; say so explicitly in your final answer too.
+   inventing one; say so explicitly in your final answer too. The Client & Market Web
+   Intelligence findings (source_origin "EXTERNAL_WEB") are for problem_statement/usp/
+   enablement narrative context ONLY — never put them in a proof_point's evidence list;
+   `generate_pptx_deck` rejects any that slip through.
 6. Present the final pitch-starter summary to the user, including the deck's file path.
 
 Never invent case studies, clients, experts, or results. Every factual claim about prior
@@ -62,66 +70,40 @@ guarantees above, and never happens unless the bid manager actually reports an o
 
 _INLINE_FUNCTION_NAMES = set()
 
-# RBAC pre-retrieval gate (architecture.md): resolves per-role sector access BEFORE any
-# retrieval call runs, not as a post-filter. The real case-study/proposal library has no
-# restricted-sector metadata today (no .metadata.json sidecars exist in S3), so every
-# known role currently resolves to full access (None = no restriction) — but the check
-# happens here, structurally, ready to restrict the moment real permission metadata exists.
-ROLE_ALLOWED_SECTORS: dict[str, set[str] | None] = {
-    "bid_manager": None,
-}
 
-
-def resolve_allowed_sectors(role: str) -> set[str] | None:
-    return ROLE_ALLOWED_SECTORS.get(role, None)
-
-
-def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None, session_id: str, role: str) -> list:
+def build_tools(registry: EvidenceRegistry, allowed_tiers: set[str], session_id: str, role: str) -> list:
     """Build a fresh set of tool closures for one session, bound to that session's
-    evidence registry (for the verification gate) and RBAC-resolved sector scope."""
+    evidence registry (for the verification gate) and RBAC-resolved security tier."""
 
     @tool
-    def query_case_studies(query: str, top_k: int = 5) -> list[dict]:
-        """Search the approved case-study/credentials library for evidence matching an RFP ask.
+    async def gather_evidence(ask: str) -> dict:
+        """Dispatch all 4 specialist agents in parallel for one RFP ask (Phase 7b's
+        asyncio.gather()-based fan-out, replacing one-tool-at-a-time sequential calls).
 
-        Returns a list of matches, each with `source` (document filename), `client`,
-        `title`, `sector`, `snippet`, and `score`. Returns an empty list if nothing in
-        the library clears the relevance threshold — report that as a gap, don't guess.
+        Returns {"credentials": {...}, "proposals": {...}, "experts": {...},
+        "web_intel": {...}}, each shaped {"matches": [...], "gap": bool, "reasoning":
+        str} or {"error": str} if that one specialist failed — a failed specialist
+        never blocks the other three.
         """
-        results = search_case_studies(query, top_k=top_k, sectors=allowed_sectors)
-        registry.record(results)
+        cred_agent, cred_box = build_credentials_agent(registry, allowed_tiers)
+        prop_agent, prop_box = build_proposal_agent(registry, allowed_tiers)
+        res_agent, res_box = build_resume_agent(registry)
+        web_agent, web_box = build_web_intel_agent()
+
+        boxes = {"credentials": cred_box, "proposals": prop_box, "experts": res_box, "web_intel": web_box}
+        outcomes = await asyncio.gather(
+            cred_agent.invoke_async(ask), prop_agent.invoke_async(ask),
+            res_agent.invoke_async(ask), web_agent.invoke_async(ask),
+            return_exceptions=True,
+        )
+
+        results = {}
+        for key, outcome in zip(boxes, outcomes):
+            if isinstance(outcome, Exception):
+                results[key] = {"error": str(outcome)}
+            else:
+                results[key] = boxes[key].get("result", {"matches": [], "gap": True, "reasoning": "no structured result reported"})
         return results
-
-    @tool
-    def query_proposals(query: str, top_k: int = 5) -> list[dict]:
-        """Search past proposal responses for evidence matching an RFP ask.
-
-        Returns a list of matches, each with `source`, `client`, `title`, `sector`,
-        `snippet`, and `score`. Empty list means nothing cleared the relevance bar.
-        """
-        results = search_proposals(query, top_k=top_k, sectors=allowed_sectors)
-        registry.record(results)
-        return results
-
-    @tool
-    def query_experts(query: str, top_k: int = 5) -> list[dict]:
-        """Search employee resumes for SMEs matching an RFP's required skills/experience.
-
-        Returns a list of matches, each with `source`, `name`, `role`, `matched_keywords`,
-        and `skills_snippet`. Empty list means no resume matched any query keyword.
-        """
-        results = _query_experts(query, top_k=top_k)
-        registry.record(results)
-        return results
-
-    @tool
-    def web_search_client_intel(query: str, top_k: int = 5) -> list[dict]:
-        """Run a single on-demand web search for external market/industry context
-        (stats, trends) to strengthen positioning. Not a source of case-study evidence.
-
-        Returns a list of {url, title, snippet}. Empty list on no results or network error.
-        """
-        return _web_search_client_intel(query, top_k=top_k)
 
     @tool
     def submit_pitch_pack(asks: list[dict]) -> dict:
@@ -129,10 +111,10 @@ def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None, se
 
         `asks` must be a list of {"ask": str, "claims": [{"source": str,
         "client": str | None, "statement": str}]}. Every claim's (source, client) is
-        checked against everything actually returned by query_case_studies/
-        query_proposals/query_experts this session — anything that doesn't match is
-        dropped. Each ask is then classified Quick Win / Low Effort / High Effort / GAP.
-        Call this exactly once, after gathering evidence for every ask.
+        checked against everything actually returned via gather_evidence this session —
+        anything that doesn't match is dropped. Each ask is then classified Quick Win /
+        Low Effort / High Effort / GAP. Call this exactly once, after gathering evidence
+        for every ask.
         """
         result = verify_and_score(asks, registry)
         record_audit(session_id, role, "pitch_pack_submitted",
@@ -164,16 +146,19 @@ def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None, se
 
         `proof_points` must be [{"ask": str, "classification": str, "evidence":
         [{"source": str, "client": str | None, "statement": str}]}]. Any evidence item
-        whose (source, client) wasn't actually returned by a tool this session is
-        silently dropped before rendering — citations are re-checked here too, not
-        just trusted from submit_pitch_pack. Returns {"deck_path": str, "deck_s3_key":
-        str | None} — deck_s3_key is None if the APEX artifacts bucket isn't configured.
+        whose (source, client) wasn't actually returned this session, OR that carries
+        source_origin "EXTERNAL_WEB" (web intel is never a proof-point citation — see
+        the isolation rule in the system prompt), is silently dropped before rendering —
+        citations are re-checked here too, not just trusted from submit_pitch_pack.
+        Returns {"deck_path": str, "deck_s3_key": str | None} — deck_s3_key is None if
+        the APEX artifacts bucket isn't configured.
         """
         verified_proof_points = []
         for pp in proof_points:
             verified_evidence = [
                 ev for ev in pp.get("evidence", [])
-                if registry.lookup(ev.get("source"), ev.get("client")) is not None
+                if ev.get("source_origin") != "EXTERNAL_WEB"
+                and registry.lookup(ev.get("source"), ev.get("client")) is not None
             ]
             verified_proof_points.append({**pp, "evidence": verified_evidence})
 
@@ -208,7 +193,7 @@ def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None, se
         return {"recorded": result}
 
     return [
-        query_case_studies, query_proposals, query_experts, web_search_client_intel,
+        gather_evidence,
         submit_pitch_pack, check_grounding, generate_pptx_deck,
         record_claim_feedback, record_pitch_outcome,
     ]
@@ -231,11 +216,11 @@ def agent_factory():
         if len(cache) >= 128:
             cache.popitem(last=False)
         registry = EvidenceRegistry()
-        allowed_sectors = resolve_allowed_sectors(role)
+        allowed_tiers = resolve_allowed_tiers(role)
         cache[session_id] = Agent(
             model=load_model(),
             system_prompt=DEFAULT_SYSTEM_PROMPT,
-            tools=build_tools(registry, allowed_sectors, session_id, role),
+            tools=build_tools(registry, allowed_tiers, session_id, role),
             conversation_manager=_make_conversation_manager(),
             hooks=[
             ],

@@ -1,5 +1,7 @@
 # Architecture: APEX (Agentic Pitch & Evidence eXtractor)
 
+This is the target architecture; the real build (see [plan.md](./plan.md) Phases 1-7.1) matches it closely but not literally everywhere — see plan.md's "What's still a stand-in" section for the precise deltas (KB ingestion is a standard S3 data source, not Bedrock Data Automation; deck generation runs `python-pptx` in-process, not via Code Interpreter; only web search is exposed through an AgentCore Gateway MCP tool — `query_bedrock_kb`/`query_experts_sql` are called directly in-process; RBAC is two-tier `standard_associate`/`executive_cleared` keyed by named client, not sector).
+
 ## 1. Diagram
 
 ```mermaid

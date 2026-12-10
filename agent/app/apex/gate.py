@@ -10,7 +10,7 @@ it's allowed into the final pitch pack.
 
 QUICK_WIN_THRESHOLD = 2  # verified claims with score >= HIGH_CONFIDENCE
 LOW_EFFORT_THRESHOLD = 1
-HIGH_CONFIDENCE = 0.5
+HIGH_CONFIDENCE = 50  # 0-100 scale (Phase 7a: KB relevance score * 100), not the old 0-1 cosine scale
 
 
 class EvidenceRegistry:
