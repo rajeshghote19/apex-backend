@@ -1,4 +1,4 @@
-# Architecture: Proposal Headstart — The Pitch Starter Pack
+# Architecture: APEX (Agentic Pitch & Evidence eXtractor)
 
 ## 1. Diagram
 
@@ -101,7 +101,7 @@ A learning loop layered on top of the above, not a new pipeline stage:
 
 ## 3. Note on RDS vs. the workshop's default stack
 
-This workshop's standing guidance defaults to **DuckDB/SQLite** for relational data and avoids RDS to keep infrastructure local and workshop-scoped. This architecture **deliberately keeps RDS Postgres** as originally diagrammed, per the participant's explicit decision — this design is being treated as a production-oriented proposal (Dentsu's actual expert/skill data, audit logging, and RFP-criteria tracking), not a throwaway workshop demo. When build sessions start, the MVP can still begin against SQLite locally and switch to RDS only once moving toward the production deployment, if that staging is preferred.
+This workshop's standing guidance defaults to **DuckDB/SQLite** for relational data and avoids RDS to keep infrastructure local and workshop-scoped. This architecture **deliberately keeps RDS Postgres** as originally diagrammed, per the participant's explicit decision — this design is being treated as a production-oriented proposal (Dentsu's actual expert/skill data, audit logging, and RFP-criteria tracking), not a throwaway workshop demo. The MVP began against local SQLite and switched to a real provisioned RDS Postgres instance (`apex-db`) in docs/plan.md Phase 6 — `agent/app/apex/db.py` still supports the SQLite path behind `APEX_DB=sqlite` for offline/local-only dev.
 
 ## 4. Mapping to `aws-agents` skills (for build time)
 

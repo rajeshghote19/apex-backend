@@ -2,7 +2,7 @@
 
 Plain Python, deliberately not an LLM call — this is what makes "never invent
 results" a structural guarantee rather than a prompting hope. The agent's
-tools (retrieval.py, experts_db.py, web_search.py) populate an evidence
+tools (retrieval.py, db.py, web_search.py) populate an evidence
 registry of everything actually returned during this session; this module
 checks every claim submitted by the Orchestrator against that registry before
 it's allowed into the final pitch pack.

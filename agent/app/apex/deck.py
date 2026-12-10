@@ -8,15 +8,46 @@ change, not a deck-structure change.
 
 Slide order matches PRD.md's pitch deck structure: Problem statement -> Capabilities
 -> Stakeholders -> Our approach -> USP -> Enablement -> Where we've done it (proof points).
+
+Generated decks are also uploaded to the APEX artifacts S3 bucket
+(s3://apex-artifacts-<account-id>/decks/<session_id>/...) so the UI's
+GET /pitch-packs/{session_id}/deck endpoint can serve a presigned URL instead
+of depending on local disk — see api.py and docs/plan.md Phase 5.
 """
 import os
 import time
 
+import boto3
 from pptx import Presentation
 from pptx.util import Inches, Pt
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data")
 OUTPUT_DIR = os.path.join(DATA_DIR, "output")
+
+ARTIFACTS_BUCKET = os.environ.get("APEX_ARTIFACTS_BUCKET")
+
+_s3 = None
+
+
+def _s3_client():
+    global _s3
+    if _s3 is None:
+        _s3 = boto3.client("s3")
+    return _s3
+
+
+def upload_deck_to_s3(local_path: str, session_id: str) -> str | None:
+    """Uploads to decks/<session_id>/<filename>. Returns the S3 key, or None if
+    APEX_ARTIFACTS_BUCKET isn't configured (local-only dev) — never raises, since
+    a missing bucket shouldn't block deck delivery."""
+    if not ARTIFACTS_BUCKET:
+        return None
+    key = f"decks/{session_id}/{os.path.basename(local_path)}"
+    try:
+        _s3_client().upload_file(local_path, ARTIFACTS_BUCKET, key)
+    except Exception:
+        return None
+    return key
 
 
 def _add_bullet_slide(prs: Presentation, title: str, bullets: list[str]):
@@ -43,14 +74,18 @@ def build_deck(
     usp: str,
     enablement: str,
     proof_points: list[dict],
-    deck_title: str = "Proposal Headstart — Pitch Starter Pack",
+    deck_title: str = "APEX — Agentic Pitch & Evidence eXtractor",
     output_dir: str = OUTPUT_DIR,
-) -> str:
+    session_id: str | None = None,
+) -> dict:
     """proof_points: [{"ask": str, "classification": str, "evidence": [{"source", "client", "statement"}]}]
 
     Every proof point's evidence must already be gate-verified by the caller
     (gate.verify_and_score) — this function renders what it's given, it does
     not re-check citations itself.
+
+    Returns {"local_path": str, "s3_key": str | None} — s3_key is None when
+    APEX_ARTIFACTS_BUCKET isn't configured (local-only dev).
     """
     prs = Presentation()
 
@@ -78,4 +113,6 @@ def build_deck(
     fname = f"pitch-pack-{int(time.time())}.pptx"
     path = os.path.join(output_dir, fname)
     prs.save(path)
-    return path
+
+    s3_key = upload_deck_to_s3(path, session_id) if session_id else None
+    return {"local_path": path, "s3_key": s3_key}

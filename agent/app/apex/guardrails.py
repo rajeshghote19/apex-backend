@@ -1,20 +1,20 @@
 """Bedrock Guardrails contextual grounding check (architecture.md).
 
 Runs the synthesized narrative against a dedicated Guardrail
-(`ProposalHeadstartGroundingGuardrail`, id in agentcore/.env.local as
-PROPOSAL_HEADSTART_GUARDRAIL_ID) with a contextual grounding policy — checks
-whether a claim is actually supported by the cited evidence text, independent
-of the deterministic citation-matching in gate.py. This is a second, different
-check: gate.py confirms the (source, client) pair was really returned by a
-tool; this confirms the claim's *wording* doesn't say more than the evidence
-text supports.
+(`ApexGroundingGuardrail`, id in agentcore/.env.local as APEX_GUARDRAIL_ID)
+with a contextual grounding policy — checks whether a claim is actually
+supported by the cited evidence text, independent of the deterministic
+citation-matching in gate.py. This is a second, different check: gate.py
+confirms the (source, client) pair was really returned by a tool; this
+confirms the claim's *wording* doesn't say more than the evidence text
+supports.
 """
 import os
 
 import boto3
 
-GUARDRAIL_ID = os.environ.get("PROPOSAL_HEADSTART_GUARDRAIL_ID", "elpkrk2tng99")
-GUARDRAIL_VERSION = os.environ.get("PROPOSAL_HEADSTART_GUARDRAIL_VERSION", "DRAFT")
+GUARDRAIL_ID = os.environ.get("APEX_GUARDRAIL_ID", "elpkrk2tng99")
+GUARDRAIL_VERSION = os.environ.get("APEX_GUARDRAIL_VERSION", "DRAFT")
 
 _client = None
 

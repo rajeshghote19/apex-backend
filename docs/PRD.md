@@ -1,4 +1,4 @@
-# PRD: Proposal Headstart — The Pitch Starter Pack
+# PRD: APEX (Agentic Pitch & Evidence eXtractor)
 
 ## 1. Problem Statement
 

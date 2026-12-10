@@ -1,18 +1,18 @@
 {
   "$schema": "https://schema.agentcore.aws.dev/v1/agentcore.json",
-  "name": "ProposalHeadstart",
+  "name": "APEX",
   "version": 1,
   "managedBy": "CDK",
   "tags": {
     "agentcore:created-by": "agentcore-cli",
-    "agentcore:project-name": "ProposalHeadstart"
+    "agentcore:project-name": "APEX"
   },
   "runtimes": [
     {
-      "name": "ProposalHeadstart",
+      "name": "APEX",
       "build": "CodeZip",
       "entrypoint": "main.py",
-      "codeLocation": "app/ProposalHeadstart/",
+      "codeLocation": "app/apex/",
       "runtimeVersion": "PYTHON_3_14",
       "networkMode": "PUBLIC",
       "protocol": "HTTP"

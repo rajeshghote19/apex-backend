@@ -1,4 +1,4 @@
-# Flow: Proposal Headstart — The Pitch Starter Pack
+# Flow: APEX (Agentic Pitch & Evidence eXtractor)
 
 ## 1. End-to-End Sequence
 

@@ -6,7 +6,7 @@ from strands.agent.conversation_manager.null_conversation_manager import NullCon
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 from model.load import load_model
 from retrieval import search_case_studies, search_proposals
-from experts_db import query_experts as _query_experts
+from db import query_experts as _query_experts
 from web_search import web_search_client_intel as _web_search_client_intel
 from gate import EvidenceRegistry, verify_and_score
 from deck import build_deck
@@ -19,7 +19,7 @@ app = BedrockAgentCoreApp()
 log = app.logger
 
 DEFAULT_SYSTEM_PROMPT = """
-You are the Proposal Headstart Orchestrator for Dentsu bid managers.
+You are APEX (Agentic Pitch & Evidence eXtractor), the Orchestrator for Dentsu bid managers.
 
 Given an unseen RFP, your job is:
 1. Extract the client's ask: goals, scope, and evaluation criteria.
@@ -166,7 +166,8 @@ def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None, se
         [{"source": str, "client": str | None, "statement": str}]}]. Any evidence item
         whose (source, client) wasn't actually returned by a tool this session is
         silently dropped before rendering — citations are re-checked here too, not
-        just trusted from submit_pitch_pack. Returns {"deck_path": str}.
+        just trusted from submit_pitch_pack. Returns {"deck_path": str, "deck_s3_key":
+        str | None} — deck_s3_key is None if the APEX artifacts bucket isn't configured.
         """
         verified_proof_points = []
         for pp in proof_points:
@@ -176,12 +177,12 @@ def build_tools(registry: EvidenceRegistry, allowed_sectors: set[str] | None, se
             ]
             verified_proof_points.append({**pp, "evidence": verified_evidence})
 
-        path = build_deck(
+        result = build_deck(
             problem_statement, capabilities, stakeholders, approach, usp, enablement,
-            verified_proof_points,
+            verified_proof_points, session_id=session_id,
         )
-        record_audit(session_id, role, "deck_generated", path)
-        return {"deck_path": path}
+        record_audit(session_id, role, "deck_generated", result["local_path"])
+        return {"deck_path": result["local_path"], "deck_s3_key": result["s3_key"]}
 
     @tool
     def record_claim_feedback(claims: list[dict]) -> dict:
