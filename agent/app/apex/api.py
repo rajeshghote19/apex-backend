@@ -172,6 +172,10 @@ async def _run_pitch_pack(session_id: str, rfp_text: str, x_apex_api_key: str | 
     result = {"summary": "".join(text_parts)}
     structured = main.get_structured_result(session_id)
     if structured is not None:
+        # Drop the transient stage/stage_detail progress markers — they live in
+        # the same bounded dict as the final result but are only meaningful
+        # while status is "pending" (see get_pitch_pack).
+        structured = {k: v for k, v in structured.items() if k not in ("stage", "stage_detail")}
         structured = _add_source_urls(structured)
         structured["coverage"] = _compute_coverage(structured.get("asks", []))
         result["structured"] = structured
@@ -227,7 +231,12 @@ async def get_pitch_pack_sessions():
 
 @app.get("/pitch-packs/{session_id}")
 async def get_pitch_pack(session_id: str, x_apex_api_key: str | None = Header(default=None)):
-    return _require_owner(session_id, x_apex_api_key)
+    session = _require_owner(session_id, x_apex_api_key)
+    if session.get("status") == "pending":
+        progress = main.get_structured_result(session_id) or {}
+        if "stage" in progress:
+            return {**session, "stage": progress["stage"], "stage_detail": progress.get("stage_detail", "")}
+    return session
 
 
 @app.get("/pitch-packs/{session_id}/deck")
