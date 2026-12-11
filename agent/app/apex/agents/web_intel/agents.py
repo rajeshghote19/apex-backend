@@ -15,6 +15,10 @@ _PROMPT_PATH = os.path.join(os.path.dirname(__file__), "prompt.md")
 with open(_PROMPT_PATH) as f:
     SYSTEM_PROMPT = f.read()
 
+# Pure narrative summarization, score hardcoded 0, never cited as evidence —
+# lowest stakes in the system, keep it cheap.
+MODEL_ID = "global.anthropic.claude-haiku-5-5"
+
 
 def build_web_intel_agent():
     box: dict = {}
@@ -31,7 +35,7 @@ def build_web_intel_agent():
         return await _web_search_client_intel_async(query, top_k=top_k)
 
     agent = Agent(
-        model=load_model(),
+        model=load_model(MODEL_ID),
         system_prompt=SYSTEM_PROMPT,
         tools=[web_search_client_intel, report_findings_tool(box)],
     )

@@ -12,6 +12,12 @@ _PROMPT_PATH = os.path.join(os.path.dirname(__file__), "prompt.md")
 with open(_PROMPT_PATH) as f:
     SYSTEM_PROMPT = f.read()
 
+# `score` is the KB's raw vector-similarity score passed through verbatim —
+# this agent only writes a one-sentence relevance justification, called once
+# per ask (+ retries), the highest call volume in the system. Low reasoning
+# depth + high volume -> cheapest/fastest model.
+MODEL_ID = "global.anthropic.claude-haiku-5-5"
+
 
 def build_credentials_agent(registry, allowed_tiers: set[str]):
     box: dict = {}
@@ -29,7 +35,7 @@ def build_credentials_agent(registry, allowed_tiers: set[str]):
         return results
 
     agent = Agent(
-        model=load_model(),
+        model=load_model(MODEL_ID),
         system_prompt=SYSTEM_PROMPT,
         tools=[query_case_studies, report_findings_tool(box)],
     )

@@ -12,6 +12,12 @@ _PROMPT_PATH = os.path.join(os.path.dirname(__file__), "prompt.md")
 with open(_PROMPT_PATH) as f:
     SYSTEM_PROMPT = f.read()
 
+# Unlike Credentials/Proposal, this agent's score is a real LLM judgment call
+# (blending sql_match_count/matched_skills with leadership/domain/YOE fit into
+# a 0-100 Candidate Fit Score, per prompt.md and docs/resume-matching/) — keep
+# a notch above Haiku; Opus is unjustified for single-shot scoring.
+MODEL_ID = "global.anthropic.claude-sonnet-5-5"
+
 
 def build_resume_agent(registry):
     box: dict = {}
@@ -29,7 +35,7 @@ def build_resume_agent(registry):
         return results
 
     agent = Agent(
-        model=load_model(),
+        model=load_model(MODEL_ID),
         system_prompt=SYSTEM_PROMPT,
         tools=[query_experts_sql, report_findings_tool(box)],
     )

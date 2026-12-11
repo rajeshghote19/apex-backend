@@ -24,6 +24,12 @@ from auth import resolve_role, InvalidApiKeyError
 app = BedrockAgentCoreApp()
 log = app.logger
 
+# Highest-stakes agent in the system — 10-20+ tool-call turns per run, tracking
+# citation-key fidelity, exact-wording grounding, and EXTERNAL_WEB isolation —
+# invoked once per session, so the Opus premium is paid once, not multiplied
+# by ask count the way each specialist's model choice would be.
+ORCHESTRATOR_MODEL_ID = "global.anthropic.claude-opus-5-5"
+
 # Structured submit_pitch_pack/generate_pptx_deck results, keyed by session_id,
 # so api.py can expose the real verify_and_score()/deck output instead of only
 # the streamed text summary — populated by the tools in build_tools() below,
@@ -439,7 +445,7 @@ def agent_factory():
         grounding_registry = GroundingRegistry()
         allowed_tiers = resolve_allowed_tiers(role)
         cache[session_id] = Agent(
-            model=load_model(),
+            model=load_model(ORCHESTRATOR_MODEL_ID),
             system_prompt=DEFAULT_SYSTEM_PROMPT,
             tools=build_tools(registry, grounding_registry, allowed_tiers, session_id, role),
             conversation_manager=_make_conversation_manager(),
