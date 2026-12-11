@@ -117,6 +117,40 @@ Goal: a pasted architecture spec (Orchestrator + 4 parallel worker agents, real 
 - **Chat UI:** `apex-ui` gained a `ChatPanel.tsx` (upload-or-paste an RFP, same review-generation path as the Starter Pack tab, rendered as condensed chat bubbles) and a nav toggle (`App.tsx`) that opens it as a fixed-width right-hand split pane — the existing document workflow (Starter Pack / Review / Audit Log tabs) stays on the left at all times rather than being replaced by a separate page.
 - **Not done in this phase:** actual slide-image rendering (preview is structured text per slide, matching PRD.md's "functional deck generation is in scope; design polish is not" — no LibreOffice/Code-Interpreter dependency added); the retry layer's `MAX_SPECIALIST_RETRIES` and `HIGH_CONFIDENCE` reuse are deliberately conservative defaults, not yet tuned against real eval data (see `aws-agents:agents-optimize` for that follow-up).
 
+## Phase 9 — Proposal-response format guideline (done)
+
+Goal: analyze the real `Proposal Responses` knowledge bank once and store a
+reusable format spec, instead of re-parsing the 41-file library on every
+future "end report" request (bid-manager ask, 2026-12-11; the deck deliverable
+is also moving from `.pptx` to `.pdf` per the same conversation — not yet
+implemented, tracked separately).
+
+- Verified structurally against **all 41** `ProposalResponse-*.docx` files
+  (not a sample): fixed skeleton (Title → intro paragraph → empty "Overview"
+  heading whose real content is a derived `Client | Case study | Function`
+  table → one or more `Heading 1` category sections → `Heading 2` case-study
+  subsections, each a literal 4-block `Client:`/`Challenge:`/`Approach:`/`Impact:`
+  pattern). Zero exceptions found across 192 case-study subsections.
+- Stored at `agent/app/apex/knowledge/proposal_response_format.md` (full
+  schema, the closed 6-value category taxonomy, and the non-negotiables for
+  generating new content in this format) plus a style-reference skeleton
+  `agent/app/apex/knowledge/proposal_response_template.docx` with the real
+  Word styles (`Title`/`Heading 1`/`Heading 2`/`Normal`/`List Bullet`)
+  already applied around `{{PLACEHOLDER}}` tokens.
+- **Wired in (follow-up, same day):** `deck.py`'s renderer (now `build_report`,
+  called via `main.py`'s renamed `generate_report` tool) was rewritten to
+  actually produce this shape instead of PRD.md's original pitch-deck outline
+  — see RELEASE.md v0.4.0. `capabilities`/`stakeholders`/`approach`/`usp`/
+  `enablement` are folded into an "Executive Summary" section ahead of the
+  "Overview" table, since the stored format has no slot for them; H1
+  "category" sections use `gate.py`'s Quick Win/Low Effort/High Effort/GAP
+  classification rather than the real library's 6-value `Function` taxonomy,
+  since no part of this pipeline's evidence carries that tag today (a
+  documented best-effort mapping, not the literal 6-value taxonomy from
+  `proposal_response_format.md`). `generate_report` now renders both `.pptx`
+  and `.pdf` on every call (new `reportlab` dependency for the PDF); the bid
+  manager picks which to download via `GET /pitch-packs/{id}/deck?format=`.
+
 ## What's still a stand-in, not the real thing
 Documented here so nothing is mistaken for production-ready:
 - Bedrock KB's native metadata `filter` doesn't work in this environment (see Phase 7/7.1 notes above) — RBAC/doc_type filtering is enforced in Python immediately after an unfiltered Retrieve call instead of inside the KB query itself. Functionally equivalent (nothing restricted ever leaves `retrieval.py`), but not the literal "pre-retrieval filter parameter" mechanism the architecture originally specified.
@@ -124,6 +158,7 @@ Documented here so nothing is mistaken for production-ready:
 - The API (`api.py`) runs the agent synchronously per request and keeps session status in an in-memory dict — fine for a demo, not for concurrent production traffic.
 - Deck preview is structured text per slide (title + bullets), not a rendered image of the actual `.pptx` — there's no LibreOffice/headless-renderer dependency in this environment, so "preview" means the same content the deck will contain, not a pixel-accurate look.
 - `industries` is an always-empty vocabulary/column for `experts` — the real resume library has no industry signal in its text at all; populating it would mean inventing data that isn't there.
+- The generated report's H1 "category" sections use classification (Quick Win/Low Effort/High Effort/GAP) as a stand-in for the real knowledge bank's 6-value `Function` taxonomy (Customer and Marketing/Digital/Sales and Operations/Center of Excellence/Product and Pricing/Other) — no retrieval metadata today carries that tag per evidence item (see Phase 9).
 
 ## When something breaks
 Per the workshop's standing guidance: invoke `aws-agents:agents-debug` first for any error, wrong answer, or tool failure, rather than guessing. Use `aws-agents:agents-deploy` specifically for CDK/IAM/deploy failures once past local dev.

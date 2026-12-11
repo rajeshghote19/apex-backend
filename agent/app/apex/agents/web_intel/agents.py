@@ -2,7 +2,7 @@
 AgentCore Gateway, for narrative context only. Its tool deliberately never
 calls `registry.record()`: external web results must never be citable as
 internal case-study/proposal/resume evidence (see main.py's
-`generate_pptx_deck` isolation check for the second layer of this guarantee)."""
+`generate_report` isolation check for the second layer of this guarantee)."""
 import os
 
 from strands import Agent, tool

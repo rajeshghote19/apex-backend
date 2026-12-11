@@ -6,7 +6,7 @@ This is the **backend** repo: the Bedrock AgentCore agent, its API, and its data
 
 ## Architecture at a glance
 
-An Orchestrator agent extracts the RFP's ask, fans out to four specialist tools (case studies, past proposals, expert resumes, external market search), runs every proposed claim through a deterministic Verification & Scoring Gate (plain Python, not an LLM call — this is what makes "never invent evidence" a structural guarantee), checks the wording of each surviving claim against its evidence with Bedrock Guardrails, then renders a real `.pptx` pitch deck. Full detail: [docs/architecture.md](docs/architecture.md), [docs/flow.md](docs/flow.md), [docs/PRD.md](docs/PRD.md), and the phased build history in [docs/plan.md](docs/plan.md).
+An Orchestrator agent extracts the RFP's ask, fans out to four specialist tools (case studies, past proposals, expert resumes, external market search), runs every proposed claim through a deterministic Verification & Scoring Gate (plain Python, not an LLM call — this is what makes "never invent evidence" a structural guarantee), checks the wording of each surviving claim against its evidence with Bedrock Guardrails, then renders a real proposal-response-formatted report as both `.pptx` and `.pdf`. Full detail: [docs/architecture.md](docs/architecture.md), [docs/flow.md](docs/flow.md), [docs/PRD.md](docs/PRD.md), and the phased build history in [docs/plan.md](docs/plan.md).
 
 ```
 apex-backend/
@@ -102,7 +102,7 @@ asyncio.run(run())
 "
 ```
 
-The expected shape of a correct run: the agent extracts several distinct asks, calls `query_case_studies`/`query_proposals`/`query_experts`/`web_search_client_intel` per ask, calls `submit_pitch_pack` exactly once (verified claims only, gaps called out explicitly), `check_grounding` on each surviving claim, then `generate_pptx_deck` exactly once — producing a real multi-slide `.pptx` with every claim cited.
+The expected shape of a correct run: the agent extracts several distinct asks, calls `query_case_studies`/`query_proposals`/`query_experts`/`web_search_client_intel` per ask, calls `submit_pitch_pack` exactly once (verified claims only, gaps called out explicitly), `check_grounding` on each surviving claim, then `generate_report` exactly once — producing a real `.pptx` and `.pdf`, in the proposal-response format (`agent/app/apex/knowledge/proposal_response_format.md`), with every claim cited.
 
 ## Known stand-ins (not yet production-grade)
 

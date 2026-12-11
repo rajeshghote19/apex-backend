@@ -1,5 +1,14 @@
 # Release History
 
+## v0.4.0
+
+Switches the final deliverable from a generic pitch-outline `.pptx` to the real proposal-response format found in the knowledge bank, and adds a `.pdf` download alongside it.
+
+- **Real format, not the generic outline**: `deck.py`'s renderer now follows `knowledge/proposal_response_format.md` — a structural spec derived from all 41 real files in `s3://rfp-db-nxt/Proposal Responses/` (Title → intro → Executive Summary → "Overview" index table → one category section per classification → one Client/Challenge/Approach/Impact case-study block per ask) — instead of PRD.md's original Problem Statement → Capabilities → ... → Proof Points outline. Best-effort mapping onto today's evidence shape (no per-ask Challenge/Approach/Impact breakdown, no `Function`/sector tag) is documented in `deck.py`'s module docstring.
+- **Two formats, one generation**: `generate_report` (renamed from `generate_pptx_deck`) renders both a `.pptx` and a `.pdf` from the same verified content on every call — `GET /pitch-packs/{id}/deck?format=pptx|pdf` serves whichever the bid manager picks; `apex-ui`'s Deliverables panel now shows two separate download buttons. PDF rendering uses `reportlab` (new dependency), kept as a direct document build rather than a LibreOffice/headless-converter dependency.
+- Artifacts moved from `s3://apex-artifacts-<account-id>/decks/<session_id>/...` to `.../reports/<session_id>/...` to hold both formats per session.
+- Added `agent/app/apex/knowledge/` — the format spec above plus a style-reference `.docx` skeleton (`proposal_response_template.docx`) with the real Word styles applied, so this structure doesn't need re-deriving from the 41-file library again.
+
 ## v0.3.0
 
 Closes 12 findings from a full security/reliability/performance code review, and gets `apex-ui` actually wired to and verified against the live backend end to end (not just mock fixtures).

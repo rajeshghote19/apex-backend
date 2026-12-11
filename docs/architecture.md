@@ -24,7 +24,7 @@ flowchart TD
         T_KB["MCP: query_bedrock_kb\n(Pre-Retrieval RBAC Filter)"]
         T_SQL["MCP: query_experts_sql\n(PostgreSQL Array & Skill Match)"]
         T_WEB["MCP: web_search_client_intel\n(Tavily / DuckDuckGo API)"]
-        T_PPT["MCP: generate_pptx_deck\n(AgentCore Code Interpreter)"]
+        T_PPT["MCP: generate_report\n(AgentCore Code Interpreter)"]
     end
 
     subgraph Data["AWS Data, Storage & Governance Layer"]
@@ -79,13 +79,13 @@ Intentionally **not** an LLM step — plain code that:
 This is the component that enforces the PRD's "never invent results" requirement structurally, rather than relying on prompting alone.
 
 ### Deck & Narrative Synthesizer
-Takes the gate's verified, scored output, assembles it into structured JSON (problem statement, capabilities, stakeholders, approach, USP, enablement, proof points), and builds the `.pptx` via `generate_pptx_deck` (AgentCore Code Interpreter + `python-pptx`).
+Takes the gate's verified, scored output, assembles it into structured JSON (problem statement, capabilities, stakeholders, approach, USP, enablement, proof points), and builds the `.pptx` via `generate_report` (AgentCore Code Interpreter + `python-pptx`).
 
 ### Gateway (MCP Tools)
 - `query_bedrock_kb` — semantic search over the Bedrock Knowledge Base, with the pre-retrieval RBAC filter applied.
 - `query_experts_sql` — structured skill/experience matching against RDS Postgres.
 - `web_search_client_intel` — external market/trend lookups.
-- `generate_pptx_deck` — invokes the Code Interpreter to build the pptx from structured JSON.
+- `generate_report` — invokes the Code Interpreter to build the pptx from structured JSON.
 
 ### Data, Storage & Governance Layer
 - **Amazon S3** — raw `.docx` source library (332 files = 261 case studies + 41 proposals + 30 resumes, each with a `.metadata.json` sidecar for permissions/sector/geo tags) and generated `.pptx` decks.
@@ -111,7 +111,7 @@ This workshop's standing guidance defaults to **DuckDB/SQLite** for relational d
 |---|---|
 | Scaffold orchestrator + first agent | `aws-agents:agents-get-started` |
 | Multi-agent fan-out, memory across sessions | `aws-agents:agents-build` |
-| Gateway tools (`query_bedrock_kb`, `query_experts_sql`, `web_search_client_intel`, `generate_pptx_deck`), Cedar policies | `aws-agents:agents-connect` |
+| Gateway tools (`query_bedrock_kb`, `query_experts_sql`, `web_search_client_intel`, `generate_report`), Cedar policies | `aws-agents:agents-connect` |
 | Deploying to AWS | `aws-agents:agents-deploy` |
 | RBAC gate, Guardrails, inbound auth, production hardening | `aws-agents:agents-harden` |
 | OTel traces, CloudWatch dashboards, eval of citation accuracy | `aws-agents:agents-optimize` |

@@ -1,11 +1,15 @@
 """Resume & SME Matching Agent — ranks employee resumes via deterministic SQL
-array-intersection, then blends an LLM fit judgment on top."""
+array-intersection (primary signal), supplemented by free-text KB semantic
+search (Phase 9) for relevant experience the controlled vocabulary can't
+express, then blends an LLM fit judgment on top of whichever tool(s) found
+each candidate."""
 import os
 
 from strands import Agent, tool
 
 from model.load import load_model
 from db import query_experts_sql as _query_experts_sql
+from retrieval import search_resumes as _search_resumes
 from agents.common import report_findings_tool
 
 _PROMPT_PATH = os.path.join(os.path.dirname(__file__), "prompt.md")
@@ -19,7 +23,7 @@ with open(_PROMPT_PATH) as f:
 MODEL_ID = "global.anthropic.claude-sonnet-5-5"
 
 
-def build_resume_agent(registry):
+def build_resume_agent(registry, allowed_tiers: set[str] | None = None):
     box: dict = {}
 
     @tool
@@ -34,9 +38,22 @@ def build_resume_agent(registry):
         registry.record(results)
         return results
 
+    @tool
+    def search_resumes_kb(query: str, top_k: int = 5) -> list[dict]:
+        """Free-text semantic search over resumes via the real Bedrock
+        Knowledge Base. Supplements `query_experts_sql` for relevant
+        experience the controlled vocabulary can't express — never a
+        replacement for it. Returns matches with `source` (an s3:// URI),
+        `name`, `role`, `snippet`, and `score` (0-100 KB relevance). Returns
+        [] when nothing clears the relevance bar.
+        """
+        results = _search_resumes(query, top_k=top_k, allowed_tiers=allowed_tiers)
+        registry.record(results)
+        return results
+
     agent = Agent(
         model=load_model(MODEL_ID),
         system_prompt=SYSTEM_PROMPT,
-        tools=[query_experts_sql, report_findings_tool(box)],
+        tools=[query_experts_sql, search_resumes_kb, report_findings_tool(box)],
     )
     return agent, box

@@ -13,7 +13,7 @@ from agents import (
     build_web_intel_agent,
 )
 from gate import EvidenceRegistry, GroundingRegistry, verify_and_score, make_citation_key, HIGH_CONFIDENCE
-from deck import build_deck
+from deck import build_report
 from guardrails import check_grounding as _check_grounding
 from audit import record_audit
 from outcomes import record_claim_feedback as _record_claim_feedback
@@ -26,11 +26,16 @@ log = app.logger
 
 # Highest-stakes agent in the system — 10-20+ tool-call turns per run, tracking
 # citation-key fidelity, exact-wording grounding, and EXTERNAL_WEB isolation —
-# invoked once per session, so the Opus premium is paid once, not multiplied
-# by ask count the way each specialist's model choice would be.
-ORCHESTRATOR_MODEL_ID = "global.anthropic.claude-opus-5-5"
+# invoked once per session. Opus would otherwise be the natural pick for that
+# (premium paid once, not multiplied by ask count like a specialist's model
+# choice would be), but this account's nxt-hack-AgentCoreStarterKitPolicy has
+# an explicit, account-wide Deny on every "*opus*" foundation model
+# (Sid DenyOpusForCodeEditor) — not something this project can opt out of.
+# Sonnet 5.5 (same as model/load.py's shared DEFAULT_MODEL_ID) is the
+# strongest model actually usable here.
+ORCHESTRATOR_MODEL_ID = "global.anthropic.claude-sonnet-5-5"
 
-# Structured submit_pitch_pack/generate_pptx_deck results, keyed by session_id,
+# Structured submit_pitch_pack/generate_report results, keyed by session_id,
 # so api.py can expose the real verify_and_score()/deck output instead of only
 # the streamed text summary — populated by the tools in build_tools() below,
 # read via get_structured_result(). Bounded the same way as the agent cache
@@ -140,12 +145,25 @@ def _backfill_omitted_evidence(asks: list[dict], ask_evidence: dict[str, dict]) 
     return backfilled
 
 
+_MAX_STAGE_LOG = 200
+
+
 def _record_progress(session_id: str, stage: str, detail: str = ""):
     """Lightweight current-stage marker for api.py's polling GET to surface
     while a run is still "pending" — piggybacks on the same bounded LRU dict
     as the final structured result, keyed by the same session_id, so there's
-    no second bookkeeping structure to keep in sync."""
-    _record_structured_result(session_id, stage=stage, stage_detail=detail)
+    no second bookkeeping structure to keep in sync.
+
+    Also appends to `stage_log` (bounded to the last _MAX_STAGE_LOG entries)
+    so the UI can render the full in-progress line history — not just the
+    single latest stage/detail — which matters once concurrent work (e.g.
+    check_grounding_batch) can produce several lines in quick succession
+    rather than one at a time."""
+    existing = _structured_results.get(session_id, {})
+    log = [*existing.get("stage_log", []), {"stage": stage, "detail": detail, "at": time.time()}]
+    if len(log) > _MAX_STAGE_LOG:
+        log = log[-_MAX_STAGE_LOG:]
+    _record_structured_result(session_id, stage=stage, stage_detail=detail, stage_log=log)
 
 DEFAULT_SYSTEM_PROMPT = """
 You are APEX (Agentic Pitch & Evidence eXtractor), the Orchestrator for Dentsu bid managers.
@@ -178,17 +196,20 @@ Given an unseen RFP, your job is:
    "EXTERNAL_WEB" — e.g. other orgs' public use cases/case studies for a similar ask) as
    `web_intel_matches` on that ask's entry in `asks`. These are carried through for
    reference only — never treated as cited evidence, never eligible for
-   `generate_pptx_deck`'s proof-point evidence, and never require a second
+   `generate_report`'s proof-point evidence, and never require a second
    `submit_pitch_pack` call.
-4. For each verified claim you plan to put in the deck, call `check_grounding` with the
-   claim's wording (`claim_text`), the evidence snippet it's based on, the ask, and that
-   claim's `source`/`client` — this is a second, independent check (Bedrock Guardrails
-   contextual grounding) that your phrasing doesn't say more than the evidence actually
-   supports. If `grounded` is false, reword the claim to match the evidence more closely
-   and call `check_grounding` again with the reworded text, or drop it — `generate_pptx_deck`
-   structurally re-checks this (not just citations) and will drop any evidence whose exact
-   `statement` text was never passed to `check_grounding` as `claim_text`, or that failed.
-5. Call `generate_pptx_deck` exactly once with the full pitch narrative (problem_statement,
+4. Once you know every verified claim you plan to put in the deck across every ask, call
+   `check_grounding_batch` ONCE with all of them together — this is a second, independent
+   check (Bedrock Guardrails contextual grounding) that your phrasing doesn't say more than
+   the evidence actually supports, and the batch tool runs every claim's check concurrently
+   instead of one sequential call per claim, so prefer it over calling `check_grounding`
+   claim by claim. Each item needs the claim's wording (`claim_text`), the evidence snippet
+   it's based on, the ask, and that claim's `source`/`client`. If any result comes back
+   `grounded: false`, reword that one claim to match the evidence more closely and re-check
+   it (either tool works for a single reworded claim) — `generate_report` structurally
+   re-checks this (not just citations) and will drop any evidence whose exact `statement`
+   text was never passed to a grounding check as `claim_text`, or that failed.
+5. Call `generate_report` exactly once with the full pitch narrative (problem_statement,
    capabilities, stakeholders, approach, usp, enablement) and `proof_points` — one entry
    per ask, each with its classification and its verified, grounding-checked evidence as
    {source, client, statement}. Each evidence item's `statement` must be the exact
@@ -197,12 +218,14 @@ Given an unseen RFP, your job is:
    list rather than inventing one; say so explicitly in your final answer too. The Client
    & Market Web Intelligence findings (source_origin "EXTERNAL_WEB") are for
    problem_statement/usp/enablement narrative context ONLY — never put them in a
-   proof_point's evidence list; `generate_pptx_deck` rejects any that slip through.
-6. Present the final pitch-starter summary to the user, including the deck's file path.
+   proof_point's evidence list; `generate_report` rejects any that slip through.
+6. Present the final pitch-starter summary to the user, including the report's file paths —
+   both a .pptx and a .pdf are generated from the same content; the bid manager chooses
+   which to download.
 
 If, in a later message (including from the chat tab), the bid manager asks you to change
 the deck — reorder slides, drop or re-emphasize a proof point, reword problem_statement/
-capabilities/stakeholders/approach/usp/enablement — call `generate_pptx_deck` again with the
+capabilities/stakeholders/approach/usp/enablement — call `generate_report` again with the
 revised narrative. Only reuse evidence whose exact (source, client, statement) already passed
 `check_grounding` this session; dropping or reordering existing verified proof points is fine,
 but never add a new claim this way without first citing it via `gather_evidence` and
@@ -262,7 +285,7 @@ def build_tools(
         builders = {
             "credentials": lambda: build_credentials_agent(registry, allowed_tiers),
             "proposals": lambda: build_proposal_agent(registry, allowed_tiers),
-            "experts": lambda: build_resume_agent(registry),
+            "experts": lambda: build_resume_agent(registry, allowed_tiers),
             "web_intel": lambda: build_web_intel_agent(),
         }
 
@@ -359,7 +382,7 @@ def build_tools(
         in the deck. Checks whether `claim_text`'s wording is actually supported by
         `evidence_text` (the cited snippet), independent of the citation match done by
         submit_pitch_pack. `source`/`client` must identify which evidence this claim is
-        based on — the verdict is recorded against them, and `generate_pptx_deck` will
+        based on — the verdict is recorded against them, and `generate_report` will
         only accept a proof-point evidence item whose (source, client, statement) exactly
         matches a prior passing `check_grounding` call; this is enforced in code, not just
         by this instruction. Returns {grounded: bool, grounding_score: float, relevance_score: float}.
@@ -372,7 +395,42 @@ def build_tools(
         return verdict
 
     @tool
-    def generate_pptx_deck(
+    async def check_grounding_batch(claims: list[dict]) -> list[dict]:
+        """Runs a Bedrock Guardrails contextual grounding check for MULTIPLE claims
+        concurrently (asyncio.gather over asyncio.to_thread, since apply_guardrail is a
+        blocking boto3 call) — use this instead of calling check_grounding one claim at
+        a time to save wall-clock time once you have more than one claim to check for
+        an ask (or across the whole pack). check_grounding still exists for a single ad
+        hoc check (e.g. re-checking one reworded claim).
+
+        `claims`: [{"claim_text": str, "evidence_text": str, "ask": str, "source": str,
+        "client": str | None}]. Returns one result per input claim, same order:
+        [{"grounded": bool, "grounding_score": float, "relevance_score": float,
+        "source": str, "client": str | None, "claim_text": str}]. Each claim's
+        (source, client, claim_text) is recorded against its own verdict exactly like
+        check_grounding does, one at a time, so generate_report's re-check still works
+        unchanged regardless of which tool produced the recorded verdict.
+        """
+        record_audit(session_id, role, "grounding_batch_started", f"{len(claims)} claims")
+        _record_progress(session_id, "grounding_batch_started", f"{len(claims)} claims")
+
+        async def _run_one(claim: dict) -> dict:
+            verdict = await asyncio.to_thread(
+                _check_grounding, claim["claim_text"], claim["evidence_text"], claim["ask"]
+            )
+            grounding_registry.record(claim["source"], claim.get("client"), claim["claim_text"], verdict)
+            detail = f"source={claim['source']} client={claim.get('client')} grounded={verdict.get('grounded')}"
+            record_audit(session_id, role, "grounding_checked", detail)
+            _record_progress(session_id, "grounding_checked", detail)
+            return {**verdict, "source": claim["source"], "client": claim.get("client"), "claim_text": claim["claim_text"]}
+
+        results = list(await asyncio.gather(*(_run_one(c) for c in claims)))
+        record_audit(session_id, role, "grounding_batch_completed", f"{len(claims)} claims")
+        _record_progress(session_id, "grounding_batch_completed", f"{len(claims)} claims")
+        return results
+
+    @tool
+    def generate_report(
         problem_statement: str,
         capabilities: list[str],
         stakeholders: list[str],
@@ -381,9 +439,12 @@ def build_tools(
         enablement: str,
         proof_points: list[dict],
     ) -> dict:
-        """Render the final pitch deck (.pptx) matching the standard pitch outline:
-        Problem Statement -> Capabilities -> Stakeholders -> Our Approach -> USP ->
-        Enablement -> Where We've Done It (one slide per ask, from `proof_points`).
+        """Render the final pitch starter pack in the real proposal-response format
+        (see knowledge/proposal_response_format.md): Title -> intro -> Executive
+        Summary -> "Overview" index table -> one category section per classification
+        (Quick Win / Low Effort / High Effort / Future Scope) -> one Client/Challenge/
+        Approach/Impact case-study block per ask. Always renders BOTH a .pptx and a
+        .pdf from the same content — the bid manager picks which one to download.
 
         `proof_points` must be [{"ask": str, "classification": str, "evidence":
         [{"source": str, "client": str | None, "statement": str, "citation_key": str
@@ -395,15 +456,15 @@ def build_tools(
         passed to check_grounding, or failed that check — citations AND grounding are
         both re-checked here, not just trusted from submit_pitch_pack/check_grounding's
         own return values.
-        Returns {"deck_path": str, "deck_s3_key": str | None} — deck_s3_key is None if
-        the APEX artifacts bucket isn't configured.
+        Returns {"pptx_path", "pdf_path", "pptx_s3_key", "pdf_s3_key"} — the *_s3_key
+        fields are None if the APEX artifacts bucket isn't configured.
 
         Callable more than once per session: if the bid manager asks for a change
-        after a deck was already generated (e.g. via the chat tab), call this again
+        after a report was already generated (e.g. via the chat tab), call this again
         with the revised narrative/proof_points — still only reusing citation_keys and
         exact-wording claims that already passed check_grounding this session, never
         inventing new evidence to satisfy the request. Each call appends to this
-        session's deck history (surfaced to the UI as `deck_history`) rather than
+        session's report history (surfaced to the UI as `deck_history`) rather than
         silently replacing the previous version, so an edit the bid manager doesn't
         like isn't a dead end.
         """
@@ -419,11 +480,11 @@ def build_tools(
             ]
             verified_proof_points.append({**pp, "evidence": verified_evidence})
 
-        result = build_deck(
+        result = build_report(
             problem_statement, capabilities, stakeholders, approach, usp, enablement,
             verified_proof_points, session_id=session_id,
         )
-        record_audit(session_id, role, "deck_generated", result["local_path"])
+        record_audit(session_id, role, "deck_generated", result["pptx_path"])
         _record_progress(session_id, "deck_generation_completed")
 
         narrative = {
@@ -437,17 +498,20 @@ def build_tools(
         }
         existing = _structured_results.get(session_id, {})
         deck_history = [*existing.get("deck_history", []), {
-            "deck_path": result["local_path"],
-            "deck_s3_key": result["s3_key"],
+            "pptx_path": result["pptx_path"],
+            "pdf_path": result["pdf_path"],
+            "pptx_s3_key": result["pptx_s3_key"],
+            "pdf_s3_key": result["pdf_s3_key"],
             "generated_at": time.time(),
             "narrative": narrative,
         }]
         _record_structured_result(
             session_id,
-            deck_path=result["local_path"], deck_s3_key=result["s3_key"],
+            pptx_path=result["pptx_path"], pdf_path=result["pdf_path"],
+            pptx_s3_key=result["pptx_s3_key"], pdf_s3_key=result["pdf_s3_key"],
             deck_narrative=narrative, deck_history=deck_history,
         )
-        return {"deck_path": result["local_path"], "deck_s3_key": result["s3_key"]}
+        return result
 
     @tool
     def record_claim_feedback(claims: list[dict]) -> dict:
@@ -474,7 +538,7 @@ def build_tools(
 
     return [
         gather_evidence,
-        submit_pitch_pack, check_grounding, generate_pptx_deck,
+        submit_pitch_pack, check_grounding, check_grounding_batch, generate_report,
         record_claim_feedback, record_pitch_outcome,
     ]
 

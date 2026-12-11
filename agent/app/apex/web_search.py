@@ -8,7 +8,7 @@ a direct DuckDuckGo lite-HTML scrape so local development still works without
 requiring a deploy.
 
 Every result is tagged `source_origin: "EXTERNAL_WEB"` — this is the explicit
-provenance marker `main.py`'s `generate_pptx_deck` checks for (on top of the
+provenance marker `main.py`'s `generate_report` checks for (on top of the
 implicit protection of web results never being added to the citation
 EvidenceRegistry) to enforce the "web intel is never a proof-point citation"
 isolation rule.

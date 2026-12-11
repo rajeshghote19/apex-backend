@@ -8,16 +8,22 @@ Creates, in order: an OpenSearch Serverless collection (VECTORSEARCH) with its
 three required security/access policies, a vector index with the field
 mapping Bedrock KB expects, an IAM service role for Bedrock to assume, then
 the Knowledge Base itself (Titan V2 embeddings) and one data source per
-doc_type (case-study, proposal) with HIERARCHICAL chunking. Idempotent per
-resource (skips anything that already exists by name) so it's safe to re-run
-after a partial failure.
+doc_type (case-study, proposal, resume) with HIERARCHICAL chunking. Idempotent
+per resource (skips anything that already exists by name) so it's safe to
+re-run after a partial failure.
+
+The vector index's `space_type` is `cosinesimil`, matching Titan V2's unit-
+normalized embeddings — if re-running this against a collection whose index
+already exists with the old `l2` metric, delete `apex-kb-index` first (this
+script can't change an existing index's distance metric in place) and
+re-ingest every data source afterward.
 
 Run from agent/app/apex/ with its uv environment active and
 agent/agentcore/.env.local sourced:
     uv run python ../../../scripts/provision_kb.py
 
-Prints APEX_KB_ID / APEX_KB_DATA_SOURCE_CASE_STUDY_ID / APEX_KB_DATA_SOURCE_PROPOSAL_ID
-to append to .env.local when done.
+Prints APEX_KB_ID / APEX_KB_CASE_STUDY_DATA_SOURCE_ID / APEX_KB_PROPOSAL_DATA_SOURCE_ID /
+APEX_KB_RESUME_DATA_SOURCE_ID to append to .env.local when done.
 """
 import json
 import time
@@ -191,7 +197,10 @@ def ensure_vector_index(collection_endpoint: str):
             "properties": {
                 "bedrock-knowledge-base-default-vector": {
                     "type": "knn_vector", "dimension": VECTOR_DIM,
-                    "method": {"name": "hnsw", "engine": "faiss", "space_type": "l2"},
+                    # Titan V2 embeddings are unit-normalized and designed for
+                    # cosine similarity, not l2 — cosinesimil is the metric
+                    # actually matching this embedding model's own design.
+                    "method": {"name": "hnsw", "engine": "faiss", "space_type": "cosinesimil"},
                 },
                 "AMAZON_BEDROCK_TEXT_CHUNK": {"type": "text"},
                 "AMAZON_BEDROCK_METADATA": {"type": "text", "index": False},
@@ -199,6 +208,13 @@ def ensure_vector_index(collection_endpoint: str):
                 "client": {"type": "keyword"},
                 "sector": {"type": "keyword"},
                 "security_tier": {"type": "keyword"},
+                # Resume-specific metadata fields (doc_type="resume" chunks
+                # have no client/sector) — mapped as keyword so they're
+                # filterable the same way doc_type/security_tier are.
+                "name": {"type": "keyword"},
+                "role": {"type": "keyword"},
+                "skills": {"type": "keyword"},
+                "certifications": {"type": "keyword"},
             }
         },
     }
@@ -247,7 +263,11 @@ def ensure_data_source(kb_id: str, doc_type: str) -> str:
             print(f"Data source {name} already exists ({ds['dataSourceId']})")
             return ds["dataSourceId"]
 
-    prefix = {"case_study": "kb-source/case-studies/", "proposal": "kb-source/proposals/"}[doc_type]
+    prefix = {
+        "case_study": "kb-source/case-studies/",
+        "proposal": "kb-source/proposals/",
+        "resume": "kb-source/resumes/",  # must match db.py's RESUME_KB_PREFIX / build_kb_source.py's RESUME_KB_PREFIX
+    }[doc_type]
     resp = bedrock_agent.create_data_source(
         knowledgeBaseId=kb_id, name=name,
         dataSourceConfiguration={
@@ -284,11 +304,13 @@ def main():
     kb_id = ensure_knowledge_base(collection_arn, role_arn)
     case_study_ds_id = ensure_data_source(kb_id, "case_study")
     proposal_ds_id = ensure_data_source(kb_id, "proposal")
+    resume_ds_id = ensure_data_source(kb_id, "resume")
 
     print("\n--- Append to agent/agentcore/.env.local ---")
     print(f"APEX_KB_ID={kb_id}")
     print(f"APEX_KB_CASE_STUDY_DATA_SOURCE_ID={case_study_ds_id}")
     print(f"APEX_KB_PROPOSAL_DATA_SOURCE_ID={proposal_ds_id}")
+    print(f"APEX_KB_RESUME_DATA_SOURCE_ID={resume_ds_id}")
     print(
         "\nNext: run scripts/build_kb_source.py to upload docx + metadata sidecars, "
         "then start-ingestion-job for each data source."

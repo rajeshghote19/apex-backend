@@ -256,21 +256,36 @@ async def get_pitch_pack(session_id: str, x_apex_api_key: str | None = Header(de
     if session.get("status") == "pending":
         progress = main.get_structured_result(session_id) or {}
         if "stage" in progress:
-            return {**session, "stage": progress["stage"], "stage_detail": progress.get("stage_detail", "")}
+            return {
+                **session,
+                "stage": progress["stage"],
+                "stage_detail": progress.get("stage_detail", ""),
+                "stage_log": progress.get("stage_log", []),
+            }
     return session
 
 
 @app.get("/pitch-packs/{session_id}/deck")
-async def get_deck_url(session_id: str, x_apex_api_key: str | None = Header(default=None)):
+async def get_deck_url(
+    session_id: str,
+    format: str = "pptx",
+    x_apex_api_key: str | None = Header(default=None),
+):
+    """Returns a presigned URL for the most recently generated report in the
+    requested `format` ("pptx" or "pdf") — both are always produced by the
+    same generate_report call (deck.py's build_report), so this just picks
+    which file extension to serve for this download."""
     _require_owner(session_id, x_apex_api_key)
+    if format not in ("pptx", "pdf"):
+        raise HTTPException(status_code=400, detail="format must be 'pptx' or 'pdf'")
     if not ARTIFACTS_BUCKET:
         raise HTTPException(status_code=503, detail="APEX_ARTIFACTS_BUCKET not configured")
     s3 = boto3.client("s3")
-    prefix = f"decks/{session_id}/"
+    prefix = f"reports/{session_id}/"
     listing = s3.list_objects_v2(Bucket=ARTIFACTS_BUCKET, Prefix=prefix)
-    contents = listing.get("Contents", [])
+    contents = [o for o in listing.get("Contents", []) if o["Key"].endswith(f".{format}")]
     if not contents:
-        raise HTTPException(status_code=404, detail="No deck found for this session")
+        raise HTTPException(status_code=404, detail=f"No .{format} report found for this session")
     key = max(contents, key=lambda o: o["LastModified"])["Key"]
     url = s3.generate_presigned_url(
         "get_object", Params={"Bucket": ARTIFACTS_BUCKET, "Key": key}, ExpiresIn=3600

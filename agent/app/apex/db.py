@@ -26,6 +26,23 @@ DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data")
 RESUME_DIR = os.path.join(DATA_DIR, "resumes")
 SQLITE_PATH = os.path.join(DATA_DIR, "index", "apex.sqlite")
 
+# Same bucket/prefix scripts/build_kb_source.py uploads resumes to for KB
+# ingestion — pointing a resume's `source` at that real s3:// object (instead
+# of a bare filename) is what lets api.py's _add_source_urls presign a real
+# citation link for resume claims, the same way it already does for
+# KB-sourced credentials/proposals claims.
+ARTIFACTS_BUCKET = os.environ.get("APEX_ARTIFACTS_BUCKET")
+RESUME_KB_PREFIX = "kb-source/resumes/"
+
+
+def _resume_source_uri(fname: str) -> str:
+    """Falls back to the bare filename when APEX_ARTIFACTS_BUCKET isn't set
+    (offline/local-only dev) — unresolvable either way without the bucket,
+    same fail-soft philosophy as deck.py's upload_deck_to_s3."""
+    if ARTIFACTS_BUCKET:
+        return f"s3://{ARTIFACTS_BUCKET}/{RESUME_KB_PREFIX}{fname}"
+    return fname
+
 PLACEHOLDER = "%s" if BACKEND == "postgres" else "?"
 
 _db_password = None
@@ -145,7 +162,7 @@ def _extract_resume(docx_path: str) -> dict:
     skills_text = skills_match.group(1).strip() if skills_match else ""
 
     return {
-        "source": os.path.basename(docx_path),
+        "source": _resume_source_uri(os.path.basename(docx_path)),
         "name": name,
         "role": role,
         "skills_text": skills_text,

@@ -46,7 +46,7 @@ class GroundingRegistry:
     """Tracks every grounding verdict actually computed this session (via
     guardrails.check_grounding), keyed by (source, client, claim_text).
 
-    This exists so generate_pptx_deck (main.py) can structurally refuse to
+    This exists so generate_report (main.py) can structurally refuse to
     render a claim that was never grounding-checked, or that was checked and
     failed, instead of only trusting the system prompt's instruction to call
     check_grounding first — the same "don't just trust the LLM followed the

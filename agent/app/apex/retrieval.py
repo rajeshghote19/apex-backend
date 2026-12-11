@@ -1,11 +1,12 @@
-"""Credentials & Case Study / Proposal Strategy retrieval (Phase 7a): real
-Bedrock Knowledge Base (`apex-kb`, Titan V2 embeddings, OpenSearch Serverless
-vector store, HIERARCHICAL chunking) — replaces the earlier Titan+cosine
-stand-in. `apex-kb`'s data sources carry per-chunk metadata (`doc_type`,
-`client`, `sector`, `security_tier`) written by scripts/build_kb_source.py,
-which is what makes the RBAC filter below a genuine pre-retrieval filter
-(the KB never returns a restricted-tier chunk in the first place) rather
-than a post-search Python filter.
+"""Credentials & Case Study / Proposal Strategy / Resume retrieval (Phase 7a,
+resume search added Phase 9): real Bedrock Knowledge Base (`apex-kb`, Titan V2
+embeddings, OpenSearch Serverless vector store, HIERARCHICAL chunking) —
+replaces the earlier Titan+cosine stand-in. `apex-kb`'s data sources carry
+per-chunk metadata (`doc_type`, `client`/`sector` or `name`/`role` for
+resumes, `security_tier`) written by scripts/build_kb_source.py, which is
+what makes the RBAC filter below a genuine pre-retrieval filter (the KB never
+returns a restricted-tier chunk in the first place) rather than a post-search
+Python filter.
 """
 import os
 
@@ -86,6 +87,11 @@ def _retrieve(query: str, doc_type: str, top_k: int, allowed_tiers: set[str]) ->
             "client": metadata.get("client"),
             "title": metadata.get("client"),
             "sector": metadata.get("sector"),
+            # Resume chunks carry name/role instead of client/sector — always
+            # pulled here (harmlessly None for case_study/proposal) so
+            # search_resumes doesn't need a second KB round trip to get them.
+            "name": metadata.get("name"),
+            "role": metadata.get("role"),
             "snippet": r.get("content", {}).get("text", "")[:500],
             # KB relevance scores are already 0-1; normalized to 0-100 to match
             # the spec's "Credential Match Score" / "Approach Alignment Score".
@@ -104,3 +110,14 @@ def search_case_studies(query: str, top_k: int = 5, allowed_tiers: set[str] | No
 
 def search_proposals(query: str, top_k: int = 5, allowed_tiers: set[str] | None = None) -> list[dict]:
     return _retrieve(query, "proposal", top_k, allowed_tiers or {"standard"})
+
+
+def search_resumes(query: str, top_k: int = 5, allowed_tiers: set[str] | None = None) -> list[dict]:
+    """Free-text semantic search over resumes via the KB — supplements (never
+    replaces) the resume specialist's deterministic SQL array-intersection
+    (db.query_experts_sql) for matches the controlled vocabulary can't
+    express. Results carry `name`/`role` (resume chunks have no
+    `client`/`sector`); `report_findings_tool`'s citation_key join already
+    falls back to `name` when `client` is absent, so these join the same way
+    SQL-sourced resume matches already do."""
+    return _retrieve(query, "resume", top_k, allowed_tiers or {"standard"})
