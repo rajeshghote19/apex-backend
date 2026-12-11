@@ -12,7 +12,7 @@ from agents import (
     build_resume_agent,
     build_web_intel_agent,
 )
-from gate import EvidenceRegistry, GroundingRegistry, verify_and_score, HIGH_CONFIDENCE
+from gate import EvidenceRegistry, GroundingRegistry, verify_and_score, make_citation_key, HIGH_CONFIDENCE
 from deck import build_deck
 from guardrails import check_grounding as _check_grounding
 from audit import record_audit
@@ -91,6 +91,53 @@ def _merge_specialist_results(base: dict, retry: dict) -> dict:
         "gap": len(matches) == 0,
         "reasoning": retry.get("reasoning") or base.get("reasoning", ""),
     }
+
+
+# Specialist keys whose matches are meant to become citable claims. web_intel
+# is deliberately excluded — its results are narrative-only (source_origin
+# "EXTERNAL_WEB") and never registered in the EvidenceRegistry in the first
+# place, so there's nothing for this backstop to backfill for it.
+CITABLE_SPECIALISTS = ("credentials", "proposals", "experts")
+
+
+def _backfill_omitted_evidence(asks: list[dict], ask_evidence: dict[str, dict]) -> list[dict]:
+    """Deterministic backstop, same spirit as gate.py's citation check: every
+    other "never invent"/"never drop silently" guarantee in this system is
+    enforced in code, but whether the orchestrator actually copies a
+    specialist's gather_evidence findings into submit_pitch_pack's claims was
+    previously enforced nowhere — if the LLM simply forgot one specialist for
+    one ask, that evidence vanished with no trace (not even a
+    dropped_uncited_claim, since it was never submitted at all). This runs
+    just before gate.verify_and_score: for each ask, if a citable specialist
+    found real matches but none of its citation_keys appear among the
+    orchestrator's submitted claims for that ask, auto-append its single
+    highest-scoring match as a claim before verification proceeds.
+    """
+    backfilled = []
+    for item in asks:
+        evidence = ask_evidence.get(item.get("ask"), {})
+        claims = list(item.get("claims", []))
+        cited_keys = {
+            c.get("citation_key") or make_citation_key(c.get("source"), c.get("client"))
+            for c in claims
+        }
+        for specialist in CITABLE_SPECIALISTS:
+            specialist_result = evidence.get(specialist, {})
+            if "error" in specialist_result:
+                continue
+            matches = specialist_result.get("matches", [])
+            if not matches or any(m.get("citation_key") in cited_keys for m in matches):
+                continue
+            best = max(matches, key=lambda m: m.get("score") or 0)
+            claims.append({
+                "source": best.get("source"),
+                "client": best.get("client") or best.get("name"),
+                "statement": best.get("reasoning") or f"Relevant match found by the {specialist} specialist.",
+                "citation_key": best.get("citation_key"),
+                "reasoning": best.get("reasoning"),
+            })
+        backfilled.append({**item, "claims": claims})
+    return backfilled
 
 
 def _record_progress(session_id: str, stage: str, detail: str = ""):
@@ -185,6 +232,11 @@ def build_tools(
     evidence registry (for the verification gate), grounding registry (for the
     structural grounding-check enforcement), and RBAC-resolved security tier."""
 
+    # Per-ask gather_evidence results, kept so submit_pitch_pack can run
+    # _backfill_omitted_evidence against what was actually found — not just
+    # what the orchestrator chose to submit.
+    ask_evidence: dict[str, dict] = {}
+
     @tool
     async def gather_evidence(ask: str) -> dict:
         """Dispatch all 4 specialist agents in parallel for one RFP ask (Phase 7b's
@@ -260,6 +312,7 @@ def build_tools(
         )
         record_audit(session_id, role, "evidence_gather_completed", detail)
         _record_progress(session_id, "evidence_gather_completed", detail)
+        ask_evidence[ask] = results
         return results
 
     @tool
@@ -279,9 +332,17 @@ def build_tools(
         anything that doesn't match is dropped. Each ask is then classified Quick Win /
         Low Effort / High Effort / GAP. Call this exactly once, after gathering evidence
         for every ask.
+
+        Before verification, a deterministic backstop (_backfill_omitted_evidence)
+        checks each ask against what gather_evidence actually found: if credentials,
+        proposals, or experts turned up a real match for an ask but none of its
+        citation_keys made it into your claims above, its single highest-scoring match
+        is auto-appended as a claim — so a specialist's real evidence can't silently
+        vanish just because it was left out of this call.
         """
         record_audit(session_id, role, "pitch_pack_submission_started", f"{len(asks)} asks")
         _record_progress(session_id, "pitch_pack_submission_started")
+        asks = _backfill_omitted_evidence(asks, ask_evidence)
         result = verify_and_score(asks, registry)
         record_audit(session_id, role, "pitch_pack_submitted",
                      f"gaps={result['total_gaps']} dropped_uncited={result['total_dropped']}")
